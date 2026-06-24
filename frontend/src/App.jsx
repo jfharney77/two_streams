@@ -1,0 +1,368 @@
+import { useState, useRef, useEffect, useCallback } from 'react'
+
+const API_BASE = '/chat'
+const PANEL_COUNTS = [2, 4, 6, 8]
+
+function ChatMessage({ role, text }) {
+  return (
+    <div className={`flex ${role === 'user' ? 'justify-end' : 'justify-start'} mb-2`}>
+      <div
+        className={`max-w-[90%] rounded-2xl px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap ${
+          role === 'user'
+            ? 'bg-indigo-600 text-white rounded-br-md'
+            : 'bg-gray-800 text-gray-100 rounded-bl-md'
+        }`}
+      >
+        {text}
+      </div>
+    </div>
+  )
+}
+
+function TimingBar({ ttft, ttlt, loading }) {
+  return (
+    <div className="flex items-center gap-3 px-2 py-1.5 text-[10px] text-gray-400 border-t border-gray-800 bg-gray-900/60">
+      <span>
+        TTFT:{' '}
+        <span className="font-mono text-emerald-400">
+          {ttft !== null ? `${ttft} ms` : loading ? '...' : '—'}
+        </span>
+      </span>
+      <span>
+        TTLT:{' '}
+        <span className="font-mono text-amber-400">
+          {ttlt !== null ? `${ttlt} ms` : loading ? '...' : '—'}
+        </span>
+      </span>
+    </div>
+  )
+}
+
+function ChatPanel({ title, messages, timing, loading, isBatch }) {
+  const scrollRef = useRef(null)
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight
+    }
+  }, [messages])
+
+  return (
+    <div className="flex flex-col min-w-0 min-h-0 border border-gray-800 rounded-xl overflow-hidden bg-gray-900">
+      <div className="px-3 py-1.5 text-xs font-semibold bg-gray-800/80 border-b border-gray-700 flex items-center gap-1.5 shrink-0">
+        <span className={isBatch ? 'text-blue-400' : 'text-purple-400'}>●</span>
+        <span className="truncate">{title}</span>
+        {loading && (
+          <span className="ml-auto inline-block h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+        )}
+      </div>
+      <div ref={scrollRef} className="flex-1 overflow-y-auto p-2 space-y-1 min-h-0">
+        {messages.length === 0 && (
+          <p className="text-gray-600 text-[10px] text-center mt-4">Waiting…</p>
+        )}
+        {messages.map((m, i) => (
+          <ChatMessage key={i} role={m.role} text={m.text} />
+        ))}
+      </div>
+      <TimingBar ttft={timing.ttft} ttlt={timing.ttlt} loading={loading} />
+    </div>
+  )
+}
+
+function initPanels(count) {
+  return Array.from({ length: count }, () => ({
+    messages: [],
+    timing: { ttft: null, ttlt: null },
+    loading: false,
+  }))
+}
+
+export default function App() {
+  const [input, setInput] = useState('')
+  const [panelCount, setPanelCount] = useState(2)
+  const [panels, setPanels] = useState(() => initPanels(2))
+  const [vramStats, setVramStats] = useState({ current: 0, peak: 0 })
+  const abortRef = useRef(null)
+  const pollRef = useRef(null)
+
+  const anyLoading = panels.some((p) => p.loading)
+  const half = panelCount / 2
+
+  // Poll VRAM stats while requests are active
+  useEffect(() => {
+    if (anyLoading) {
+      setVramStats((prev) => ({ ...prev, peak: 0 }))
+      const poll = async () => {
+        try {
+          const resp = await fetch('/stats')
+          const data = await resp.json()
+          const mb = data.vram_mb || 0
+          setVramStats((prev) => ({
+            current: mb,
+            peak: Math.max(prev.peak, mb),
+          }))
+        } catch {}
+      }
+      poll()
+      pollRef.current = setInterval(poll, 300)
+      return () => clearInterval(pollRef.current)
+    } else {
+      if (pollRef.current) clearInterval(pollRef.current)
+      // Do one final poll to capture the last value
+      fetch('/stats')
+        .then((r) => r.json())
+        .then((data) => {
+          const mb = data.vram_mb || 0
+          setVramStats((prev) => ({
+            current: mb,
+            peak: Math.max(prev.peak, mb),
+          }))
+        })
+        .catch(() => {})
+    }
+  }, [anyLoading])
+
+  const handleCountChange = useCallback((e) => {
+    const n = Number(e.target.value)
+    setPanelCount(n)
+    setPanels(initPanels(n))
+  }, [])
+
+  const updatePanel = useCallback((idx, updater) => {
+    setPanels((prev) => {
+      const next = [...prev]
+      next[idx] = { ...next[idx], ...updater(next[idx]) }
+      return next
+    })
+  }, [])
+
+  const handleSubmit = useCallback(
+    async (e) => {
+      e.preventDefault()
+      const msg = input.trim()
+      if (!msg) return
+
+      setInput('')
+
+      if (abortRef.current) abortRef.current.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
+
+      const userMsg = { role: 'user', text: msg }
+
+      // Reset all panels: add user message, clear timing, set loading
+      setPanels((prev) =>
+        prev.map((p) => ({
+          messages: [...p.messages, userMsg],
+          timing: { ttft: null, ttlt: null },
+          loading: true,
+        }))
+      )
+
+      // Fire ALL fetches immediately before any await
+      const fetches = []
+      for (let i = 0; i < panelCount; i++) {
+        const isBatch = i < half
+        const endpoint = isBatch ? 'batch' : 'stream'
+        fetches.push(
+          fetch(`${API_BASE}/${endpoint}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message: msg }),
+            signal: controller.signal,
+          })
+        )
+      }
+
+      // Now handle each response
+      const promises = fetches.map((fetchPromise, i) => {
+        const isBatch = i < half
+
+        if (isBatch) {
+          return fetchPromise
+            .then((r) => r.json())
+            .then((data) => {
+              updatePanel(i, (p) => ({
+                messages: [...p.messages, { role: 'assistant', text: data.response }],
+                timing: {
+                  ttft: data.time_to_first_token_ms,
+                  ttlt: data.time_to_last_token_ms,
+                },
+                loading: false,
+              }))
+            })
+            .catch((err) => {
+              if (err.name !== 'AbortError')
+                updatePanel(i, (p) => ({
+                  messages: [...p.messages, { role: 'assistant', text: `Error: ${err.message}` }],
+                  loading: false,
+                }))
+            })
+        }
+
+        // Streaming panel
+        return (async () => {
+          try {
+            const resp = await fetchPromise
+            const reader = resp.body.getReader()
+            const decoder = new TextDecoder()
+            let fullText = ''
+            let latestTiming = { ttft: null, ttlt: null }
+
+            // Add placeholder
+            updatePanel(i, (p) => ({
+              messages: [...p.messages, { role: 'assistant', text: '' }],
+            }))
+
+            let buffer = ''
+            while (true) {
+              const { done, value } = await reader.read()
+              if (done) break
+
+              buffer += decoder.decode(value, { stream: true })
+              const lines = buffer.split('\n')
+              buffer = lines.pop() || ''
+
+              for (const line of lines) {
+                if (!line.startsWith('data: ')) continue
+                const payload = JSON.parse(line.slice(6))
+                fullText += payload.token
+                latestTiming = {
+                  ttft: payload.time_to_first_token_ms,
+                  ttlt: payload.time_to_last_token_ms,
+                }
+
+                updatePanel(i, (p) => {
+                  const msgs = [...p.messages]
+                  msgs[msgs.length - 1] = { role: 'assistant', text: fullText }
+                  return { messages: msgs, timing: { ...latestTiming } }
+                })
+              }
+            }
+          } catch (err) {
+            if (err.name !== 'AbortError')
+              updatePanel(i, (p) => ({
+                messages: [...p.messages, { role: 'assistant', text: `Error: ${err.message}` }],
+              }))
+          } finally {
+            updatePanel(i, () => ({ loading: false }))
+          }
+        })()
+      })
+
+      await Promise.all(promises)
+    },
+    [input, panelCount, half, updatePanel],
+  )
+
+  // Grid layout: batch panels on left, stream panels on right
+  const batchPanels = panels.slice(0, half)
+  const streamPanels = panels.slice(half)
+
+  return (
+    <div className="flex flex-col h-screen max-h-screen">
+      {/* Header */}
+      <header className="px-6 py-2.5 bg-gray-900 border-b border-gray-800 shrink-0 flex items-center justify-between">
+        <h1 className="text-lg font-bold tracking-tight">
+          N-Streams{' '}
+          <span className="text-gray-500 font-normal text-sm">— Batch vs Streaming</span>
+        </h1>
+        <div className="flex items-center gap-4 text-xs text-gray-400">
+          <span>
+            VRAM:{' '}
+            <span className="font-mono text-cyan-400">
+              {vramStats.current ? `${vramStats.current.toLocaleString()} MB` : '—'}
+            </span>
+          </span>
+          <span>
+            Peak:{' '}
+            <span className="font-mono text-rose-400">
+              {vramStats.peak ? `${vramStats.peak.toLocaleString()} MB` : '—'}
+            </span>
+          </span>
+        </div>
+      </header>
+
+      {/* Input area */}
+      <form
+        onSubmit={handleSubmit}
+        className="flex items-center gap-3 px-6 py-3 bg-gray-900/50 border-b border-gray-800 shrink-0"
+      >
+        <select
+          value={panelCount}
+          onChange={handleCountChange}
+          disabled={anyLoading}
+          className="rounded-xl bg-gray-800 border border-gray-700 px-3 py-2.5 text-sm text-gray-100 outline-none focus:ring-2 focus:ring-indigo-500 transition cursor-pointer"
+        >
+          {PANEL_COUNTS.map((n) => (
+            <option key={n} value={n}>
+              {n} panels
+            </option>
+          ))}
+        </select>
+        <input
+          type="text"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder="Ask something…"
+          className="flex-1 rounded-xl bg-gray-800 border border-gray-700 px-4 py-2.5 text-sm text-gray-100 placeholder-gray-500 outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition"
+          disabled={anyLoading}
+        />
+        <button
+          type="submit"
+          disabled={anyLoading || !input.trim()}
+          className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed px-5 py-2.5 text-sm font-medium transition"
+        >
+          Send
+        </button>
+      </form>
+
+      {/* Panel grid */}
+      <div className="flex flex-1 gap-3 p-3 min-h-0 overflow-hidden">
+        {/* Batch column */}
+        <div className="flex-1 flex flex-col gap-3 min-w-0 min-h-0">
+          <div className="text-[11px] font-semibold text-blue-400 uppercase tracking-wider px-1">
+            Batch ({half})
+          </div>
+          <div
+            className="flex-1 grid gap-3 min-h-0"
+            style={{ gridTemplateRows: `repeat(${half}, 1fr)` }}
+          >
+            {batchPanels.map((p, i) => (
+              <ChatPanel
+                key={`batch-${i}`}
+                title={`Batch #${i + 1}`}
+                messages={p.messages}
+                timing={p.timing}
+                loading={p.loading}
+                isBatch={true}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Stream column */}
+        <div className="flex-1 flex flex-col gap-3 min-w-0 min-h-0">
+          <div className="text-[11px] font-semibold text-purple-400 uppercase tracking-wider px-1">
+            Streaming ({half})
+          </div>
+          <div
+            className="flex-1 grid gap-3 min-h-0"
+            style={{ gridTemplateRows: `repeat(${half}, 1fr)` }}
+          >
+            {streamPanels.map((p, i) => (
+              <ChatPanel
+                key={`stream-${i}`}
+                title={`Stream #${i + 1}`}
+                messages={p.messages}
+                timing={p.timing}
+                loading={p.loading}
+                isBatch={false}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

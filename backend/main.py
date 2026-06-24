@@ -1,0 +1,120 @@
+import os
+import time
+import json
+
+from dotenv import load_dotenv
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+import httpx
+
+load_dotenv()
+
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:latest")
+
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ChatRequest(BaseModel):
+    message: str
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "model": OLLAMA_MODEL, "ollama_url": OLLAMA_BASE_URL}
+
+
+@app.get("/stats")
+async def stats():
+    """Query Ollama /api/ps for current VRAM usage."""
+    url = f"{OLLAMA_BASE_URL}/api/ps"
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            data = resp.json()
+            models = data.get("models", [])
+            total_vram = sum(m.get("size_vram", 0) for m in models)
+            total_size = sum(m.get("size", 0) for m in models)
+            return {
+                "vram_bytes": total_vram,
+                "vram_mb": round(total_vram / (1024 * 1024), 1),
+                "total_size_mb": round(total_size / (1024 * 1024), 1),
+                "models": [
+                    {
+                        "name": m.get("name"),
+                        "vram_mb": round(m.get("size_vram", 0) / (1024 * 1024), 1),
+                        "context_length": m.get("context_length", 0),
+                    }
+                    for m in models
+                ],
+            }
+    except Exception as e:
+        return {"error": str(e), "vram_bytes": 0, "vram_mb": 0}
+
+
+@app.post("/chat/batch")
+async def chat_batch(req: ChatRequest):
+    """Send prompt to Ollama and return the full response at once with timing info."""
+    url = f"{OLLAMA_BASE_URL}/api/generate"
+    payload = {"model": OLLAMA_MODEL, "prompt": req.message, "stream": False}
+
+    t_start = time.perf_counter()
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await client.post(url, json=payload)
+        resp.raise_for_status()
+
+    t_end = time.perf_counter()
+    data = resp.json()
+
+    return {
+        "response": data.get("response", ""),
+        "time_to_first_token_ms": round((t_end - t_start) * 1000, 1),
+        "time_to_last_token_ms": round((t_end - t_start) * 1000, 1),
+    }
+
+
+@app.post("/chat/stream")
+async def chat_stream(req: ChatRequest):
+    """Stream tokens from Ollama, prepending timing metadata as SSE."""
+    url = f"{OLLAMA_BASE_URL}/api/generate"
+    payload = {"model": OLLAMA_MODEL, "prompt": req.message, "stream": True}
+
+    async def generate():
+        t_start = time.perf_counter()
+        first_token_time = None
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            async with client.stream("POST", url, json=payload) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    chunk = json.loads(line)
+                    token = chunk.get("response", "")
+
+                    now = time.perf_counter()
+                    if first_token_time is None:
+                        first_token_time = now
+
+                    event_data = {
+                        "token": token,
+                        "done": chunk.get("done", False),
+                        "time_to_first_token_ms": round(
+                            (first_token_time - t_start) * 1000, 1
+                        ),
+                        "time_to_last_token_ms": round((now - t_start) * 1000, 1),
+                    }
+                    yield f"data: {json.dumps(event_data)}\n\n"
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
