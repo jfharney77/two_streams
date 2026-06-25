@@ -1,0 +1,477 @@
+IDEAS / IMPLEMENTATION NOTES
+============================
+Consolidated from specs/01 through specs/10.
+
+
+─────────────────────────────────────────────────────────────────
+01 – ACCURATE BATCH TTFT MEASUREMENT
+─────────────────────────────────────────────────────────────────
+File: backend/main.py  —  replace /chat/batch
+
+Use Ollama's streaming API internally to capture the exact moment the first
+token arrives, then buffer all tokens and return the full response in one JSON
+body. Client contract is unchanged.
+
+    from fastapi import FastAPI, HTTPException
+
+    @app.post("/chat/batch")
+    async def chat_batch(req: ChatRequest):
+        url = f"{OLLAMA_BASE_URL}/api/generate"
+        payload = {"model": OLLAMA_MODEL, "prompt": req.message, "stream": True}
+
+        t_start = time.perf_counter()
+        first_token_time = None
+        tokens = []
+
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                async with client.stream("POST", url, json=payload) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        chunk = json.loads(line)
+                        token = chunk.get("response", "")
+                        if token and first_token_time is None:
+                            first_token_time = time.perf_counter()
+                        tokens.append(token)
+                        if chunk.get("done"):
+                            break
+        except httpx.HTTPStatusError as e:
+            raise HTTPException(status_code=502, detail=f"Ollama error: {e.response.status_code}")
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=str(e))
+
+        t_end = time.perf_counter()
+        return {
+            "response": "".join(tokens),
+            "time_to_first_token_ms": round((first_token_time - t_start) * 1000, 1)
+                                      if first_token_time else None,
+            "time_to_last_token_ms": round((t_end - t_start) * 1000, 1),
+        }
+
+No frontend changes required.
+
+
+─────────────────────────────────────────────────────────────────
+02 – TRUE MULTI-TURN CONVERSATION CONTEXT
+─────────────────────────────────────────────────────────────────
+File: backend/main.py  —  extend ChatRequest + add prompt builder
+
+    class Message(BaseModel):
+        role: str   # "user" or "assistant"
+        text: str
+
+    class ChatRequest(BaseModel):
+        message: str
+        history: list[Message] = []
+
+    def build_prompt(history: list[Message], message: str) -> str:
+        parts = []
+        for m in history:
+            prefix = "User" if m.role == "user" else "Assistant"
+            parts.append(f"{prefix}: {m.text}")
+        parts.append(f"User: {message}")
+        parts.append("Assistant:")
+        return "\n".join(parts)
+
+In both /chat/batch and /chat/stream replace:
+    "prompt": req.message
+with:
+    "prompt": build_prompt(req.history, req.message)
+
+File: frontend/src/App.jsx
+
+    const buildHistory = (panelMessages) =>
+      panelMessages
+        .filter((m) => !m.truncated && (m.role === 'user' || m.role === 'assistant'))
+        .map((m) => ({ role: m.role, text: m.text }))
+
+In handleSubmit, change each fetch body to:
+    body: JSON.stringify({ message: msg, history: buildHistory(panels[i].messages) })
+
+Each panel tracks its own independent history; they do not share context.
+
+
+─────────────────────────────────────────────────────────────────
+03 – STREAMING ERROR VISIBILITY
+─────────────────────────────────────────────────────────────────
+File: backend/main.py  —  replace /chat/stream
+
+Establish the Ollama connection and call raise_for_status() BEFORE returning
+StreamingResponse so headers haven't been committed yet. Mid-stream errors
+after that point are emitted as SSE error events.
+
+    @app.post("/chat/stream")
+    async def chat_stream(req: ChatRequest):
+        url = f"{OLLAMA_BASE_URL}/api/generate"
+        payload = {"model": OLLAMA_MODEL, "prompt": req.message, "stream": True}
+
+        client = httpx.AsyncClient(timeout=120.0)
+        try:
+            resp = await client.send(
+                client.build_request("POST", url, json=payload),
+                stream=True,
+            )
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            await client.aclose()
+            raise HTTPException(status_code=502, detail=f"Ollama error: {e.response.status_code}")
+        except Exception as e:
+            await client.aclose()
+            raise HTTPException(status_code=502, detail=str(e))
+
+        async def generate():
+            try:
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    # ... existing token/timing logic ...
+                    yield f"data: {json.dumps(event_data)}\n\n"
+            except Exception as e:
+                yield f"data: {json.dumps({'error': str(e), 'done': True})}\n\n"
+            finally:
+                await resp.aclose()
+                await client.aclose()
+
+        return StreamingResponse(generate(), media_type="text/event-stream")
+
+File: frontend/src/App.jsx  —  in the SSE parse loop
+
+    const payload = JSON.parse(line.slice(6))
+    if (payload.error) {
+      updatePanel(i, (p) => {
+        const msgs = [...p.messages]
+        msgs[msgs.length - 1] = { role: 'assistant', text: `Error: ${payload.error}` }
+        return { messages: msgs }
+      })
+      break
+    }
+
+
+─────────────────────────────────────────────────────────────────
+04 – BATCH ENDPOINT ERROR HANDLING
+─────────────────────────────────────────────────────────────────
+File: backend/main.py  —  wrap /chat/batch httpx calls
+
+(Applied on top of the updated /chat/batch from Spec 01.)
+
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Ollama request timed out")
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(status_code=502, detail=f"Ollama returned {e.response.status_code}")
+    except httpx.ConnectError:
+        raise HTTPException(status_code=502, detail=f"Cannot connect to Ollama at {OLLAMA_BASE_URL}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+File: frontend/src/App.jsx  —  parse error detail from JSON body in batch handler
+
+    .then((r) => {
+      if (!r.ok) return r.json().then((e) => Promise.reject(new Error(e.detail || r.statusText)))
+      return r.json()
+    })
+
+
+─────────────────────────────────────────────────────────────────
+05 – VRAM PEAK ACCURACY
+─────────────────────────────────────────────────────────────────
+File: frontend/src/App.jsx
+
+Replace the single vramStats object with two independent state values:
+
+    const [vramCurrent, setVramCurrent] = useState(0)
+    const [vramPeak, setVramPeak] = useState(0)
+
+Add a stable poll handler (does NOT reset peak):
+
+    const handleVramPoll = useCallback((mb) => {
+      setVramCurrent(mb)
+      setVramPeak((prev) => Math.max(prev, mb))
+    }, [])
+
+Replace the anyLoading useEffect — remove the `peak: 0` reset entirely:
+
+    useEffect(() => {
+      if (!anyLoading) return
+      const poll = async () => {
+        try {
+          const resp = await fetch('/stats')
+          const data = await resp.json()
+          handleVramPoll(data.vram_mb || 0)
+        } catch {}
+      }
+      poll()
+      const id = setInterval(poll, 300)
+      return () => clearInterval(id)
+    }, [anyLoading, handleVramPoll])
+
+Add a reset button in the header next to the Peak display:
+
+    <button
+      onClick={() => setVramPeak(0)}
+      className="text-[10px] text-gray-600 hover:text-gray-400 underline ml-1 transition"
+    >
+      reset
+    </button>
+
+
+─────────────────────────────────────────────────────────────────
+06 – ABORTED STREAM VISUAL INDICATOR
+─────────────────────────────────────────────────────────────────
+File: frontend/src/App.jsx  —  streaming catch block
+
+Replace the `if (err.name !== 'AbortError')` guard with:
+
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        updatePanel(i, (p) => {
+          const msgs = [...p.messages]
+          if (msgs.length > 0 && msgs[msgs.length - 1].role === 'assistant') {
+            msgs[msgs.length - 1] = { ...msgs[msgs.length - 1], truncated: true }
+          }
+          return { messages: msgs }
+        })
+      } else {
+        updatePanel(i, (p) => ({
+          messages: [...p.messages, { role: 'assistant', text: `Error: ${err.message}` }],
+        }))
+      }
+    }
+
+File: frontend/src/App.jsx  —  ChatMessage component
+
+    function ChatMessage({ role, text, truncated }) {
+      return (
+        <div className={`flex ${role === 'user' ? 'justify-end' : 'justify-start'} mb-2`}>
+          <div className={`max-w-[90%] rounded-2xl px-3 py-2 text-xs leading-relaxed
+            whitespace-pre-wrap
+            ${role === 'user' ? 'bg-indigo-600 text-white rounded-br-md'
+                              : 'bg-gray-800 text-gray-100 rounded-bl-md'}
+            ${truncated ? 'opacity-50' : ''}`}
+          >
+            {text}
+            {truncated && (
+              <span className="block mt-1 text-[9px] text-yellow-500 font-mono">[interrupted]</span>
+            )}
+          </div>
+        </div>
+      )
+    }
+
+Pass truncated={m.truncated} in the ChatMessage render call.
+In buildHistory (Spec 02), skip truncated messages: .filter((m) => !m.truncated && ...)
+
+
+─────────────────────────────────────────────────────────────────
+07 – PANEL COUNT CHANGE CONFIRMATION
+─────────────────────────────────────────────────────────────────
+File: frontend/src/App.jsx
+
+Add state:
+    const [pendingCount, setPendingCount] = useState(null)
+
+Replace handleCountChange:
+
+    const handleCountChange = useCallback((e) => {
+      const n = Number(e.target.value)
+      const hasHistory = panels.some((p) => p.messages.length > 0)
+      if (hasHistory) {
+        setPendingCount(n)
+      } else {
+        setPanelCount(n)
+        setPanels(initPanels(n))
+      }
+    }, [panels])
+
+Add confirm/cancel handlers:
+
+    const confirmCountChange = useCallback(() => {
+      if (pendingCount === null) return
+      setPanelCount(pendingCount)
+      setPanels(initPanels(pendingCount))
+      setPendingCount(null)
+    }, [pendingCount])
+
+    const cancelCountChange = useCallback(() => setPendingCount(null), [])
+
+Add confirmation banner below the form (renders only when pendingCount !== null):
+
+    {pendingCount !== null && (
+      <div className="flex items-center gap-2 px-4 py-2 bg-yellow-900/40 border
+                      border-yellow-700 rounded-xl text-xs text-yellow-300 shrink-0">
+        <span>Switch to {pendingCount} panels? This clears all history.</span>
+        <button onClick={confirmCountChange}
+                className="text-yellow-200 underline hover:text-white">Confirm</button>
+        <button onClick={cancelCountChange}
+                className="text-gray-400 underline hover:text-white">Cancel</button>
+      </div>
+    )}
+
+The <select> is controlled (value={panelCount}), so cancelling auto-reverts it.
+
+
+─────────────────────────────────────────────────────────────────
+08 – RUNTIME MODEL SELECTION
+─────────────────────────────────────────────────────────────────
+File: backend/main.py  —  new endpoint + extend ChatRequest
+
+    @app.get("/models")
+    async def list_models():
+        url = f"{OLLAMA_BASE_URL}/api/tags"
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                data = resp.json()
+                return {"models": [m["name"] for m in data.get("models", [])]}
+        except Exception as e:
+            return {"models": [], "error": str(e)}
+
+    class ChatRequest(BaseModel):
+        message: str
+        model: str | None = None
+
+In both chat endpoints, resolve model:
+    model = req.model or OLLAMA_MODEL
+    payload = {"model": model, ...}
+
+File: frontend/vite.config.js  —  add /models to proxy
+
+    proxy: {
+      '/chat': 'http://localhost:8001',
+      '/health': 'http://localhost:8001',
+      '/stats': 'http://localhost:8001',
+      '/models': 'http://localhost:8001',
+    },
+
+File: frontend/src/App.jsx
+
+    const [availableModels, setAvailableModels] = useState([])
+    const [selectedModel, setSelectedModel] = useState('')
+
+    useEffect(() => {
+      fetch('/models')
+        .then((r) => r.json())
+        .then((data) => {
+          setAvailableModels(data.models || [])
+          if (data.models?.length > 0) setSelectedModel(data.models[0])
+        })
+        .catch(() => {})
+    }, [])
+
+In handleSubmit fetch body:
+    body: JSON.stringify({ message: msg, model: selectedModel })
+
+In header, add selector (only when >1 model available):
+
+    {availableModels.length > 1 && (
+      <select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}
+              disabled={anyLoading}
+              className="rounded-lg bg-gray-800 border border-gray-700 px-2 py-1
+                         text-xs text-gray-200 outline-none focus:ring-1
+                         focus:ring-indigo-500 transition">
+        {availableModels.map((m) => (
+          <option key={m} value={m}>{m}</option>
+        ))}
+      </select>
+    )}
+
+
+─────────────────────────────────────────────────────────────────
+09 – PER-PANEL PROMPT OVERRIDES
+─────────────────────────────────────────────────────────────────
+File: frontend/src/App.jsx
+
+Extend initPanels:
+    function initPanels(count) {
+      return Array.from({ length: count }, () => ({
+        messages: [],
+        timing: { ttft: null, ttlt: null },
+        loading: false,
+        promptPrefix: '',
+      }))
+    }
+
+Add prefix updater:
+    const updatePanelPrefix = useCallback((idx, value) => {
+      setPanels((prev) => {
+        const next = [...prev]
+        next[idx] = { ...next[idx], promptPrefix: value }
+        return next
+      })
+    }, [])
+
+Prompt assembly in handleSubmit:
+    const assemblePrompt = (panelIdx, baseMsg) => {
+      const prefix = panels[panelIdx].promptPrefix.trim()
+      return prefix ? `${prefix}\n\n${baseMsg}` : baseMsg
+    }
+    // In fetch loop:
+    body: JSON.stringify({ message: assemblePrompt(i, msg) })
+
+ChatPanel — add collapsible prefix textarea in the panel header:
+
+    function ChatPanel({ ..., promptPrefix, onPrefixChange }) {
+      const [showPrefix, setShowPrefix] = useState(false)
+      return (
+        <div className="flex flex-col ...">
+          <div className="panel-header ...">
+            <span ...>●</span>
+            <span className="truncate flex-1">{title}</span>
+            <button onClick={() => setShowPrefix((v) => !v)}
+                    className="text-gray-500 hover:text-gray-300 text-[10px] px-1"
+                    title="Panel prompt prefix">⚙</button>
+            {loading && <span className="...animate-pulse" />}
+          </div>
+          {showPrefix && (
+            <div className="px-2 py-1 border-b border-gray-700 bg-gray-800/50">
+              <textarea value={promptPrefix} onChange={(e) => onPrefixChange(e.target.value)}
+                        placeholder="System / prefix prompt…" rows={2} disabled={loading}
+                        className="w-full bg-transparent text-[10px] text-gray-300
+                                   placeholder-gray-600 resize-none outline-none" />
+            </div>
+          )}
+          {/* existing messages + timing bar */}
+        </div>
+      )
+    }
+
+Pass promptPrefix={p.promptPrefix} and onPrefixChange={(v) => updatePanelPrefix(i, v)}
+in both batch and stream panel render loops.
+The prefix is NOT shown in the chat message history.
+
+
+─────────────────────────────────────────────────────────────────
+10 – CONFIGURABLE CORS ORIGINS
+─────────────────────────────────────────────────────────────────
+File: backend/main.py  —  replace hardcoded CORS middleware
+
+    CORS_ORIGINS = os.getenv("CORS_ORIGINS", "*")
+
+    if CORS_ORIGINS == "*":
+        cors_origins = ["*"]
+        allow_credentials = False   # wildcard + credentials is invalid per CORS spec
+    else:
+        cors_origins = [o.strip() for o in CORS_ORIGINS.split(",") if o.strip()]
+        allow_credentials = True
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=allow_credentials,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+File: backend/.env.example  —  document new variable
+
+    # Comma-separated allowed origins, or * for any (local dev only)
+    # Example: CORS_ORIGINS=https://your-domain.com,https://other.example.com
+    CORS_ORIGINS=*
+
+Local dev behavior is unchanged (CORS_ORIGINS defaults to * when unset).
