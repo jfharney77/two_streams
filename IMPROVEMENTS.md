@@ -37,6 +37,17 @@ Result: `time_to_first_token_ms` now reflects true time-to-first-token (model wa
 
 **Files changed:** `backend/main.py` (`chat_stream` endpoint), `frontend/src/App.jsx` (streaming panel handler in `handleSubmit`).
 
+## VRAM peak as session high-water mark (2026-06-24)
+
+**Problem:** The `useEffect` that starts VRAM polling ran `setVramStats(prev => ({ ...prev, peak: 0 }))` every time `anyLoading` flipped to `true`. This meant submitting a new prompt silently zeroed out the peak before any poll results came in — losing the high-water mark from the previous request and creating a race window where the reset could land after the first poll, wiping an already-meaningful reading.
+
+**Fix:**
+- Removed the automatic `peak: 0` reset from the `anyLoading` effect entirely. Peak now accumulates across all requests in the session (true high-water mark).
+- Extracted the reset into a `resetPeak` callback (`useCallback`).
+- Added a **Reset Peak** button in the header (next to the Peak display) that calls `resetPeak`, giving the user explicit control over when the high-water mark clears.
+
+**Files changed:** `frontend/src/App.jsx` only.
+
 ## Batch endpoint error handling (2026-06-24)
 
 **Problem:** `/chat/batch` had no exception handling around its httpx calls. A connection failure, timeout, or bad HTTP status from Ollama propagated as an unhandled exception, producing a raw 500 traceback in the response body with no actionable detail for the client.

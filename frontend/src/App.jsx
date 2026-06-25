@@ -88,10 +88,13 @@ export default function App() {
   const anyLoading = panels.some((p) => p.loading)
   const half = panelCount / 2
 
+  const resetPeak = useCallback(() => {
+    setVramStats((prev) => ({ ...prev, peak: 0 }))
+  }, [])
+
   // Poll VRAM stats while requests are active
   useEffect(() => {
     if (anyLoading) {
-      setVramStats((prev) => ({ ...prev, peak: 0 }))
       const poll = async () => {
         try {
           const resp = await fetch('/stats')
@@ -309,6 +312,12 @@ export default function App() {
               {vramStats.peak ? `${vramStats.peak.toLocaleString()} MB` : '—'}
             </span>
           </span>
+          <button
+            onClick={resetPeak}
+            className="rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 px-2 py-1 text-[10px] text-gray-400 hover:text-gray-200 transition"
+          >
+            Reset Peak
+          </button>
         </div>
       </header>
 
