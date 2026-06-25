@@ -81,17 +81,24 @@ async def chat_batch(req: ChatRequest):
     first_token_time = None
     tokens: list[str] = []
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        async with client.stream("POST", url, json=payload) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line:
-                    continue
-                chunk = json.loads(line)
-                token = chunk.get("message", {}).get("content", "")
-                if token and first_token_time is None:
-                    first_token_time = time.perf_counter()
-                tokens.append(token)
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            async with client.stream("POST", url, json=payload) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    chunk = json.loads(line)
+                    token = chunk.get("message", {}).get("content", "")
+                    if token and first_token_time is None:
+                        first_token_time = time.perf_counter()
+                    tokens.append(token)
+    except httpx.ConnectError as exc:
+        raise HTTPException(status_code=502, detail=f"Cannot reach Ollama at {OLLAMA_BASE_URL}: {exc}")
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail=f"Ollama at {OLLAMA_BASE_URL} timed out after 120 s")
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=502, detail=f"Ollama returned {exc.response.status_code}: {exc.response.text[:200]}")
 
     t_end = time.perf_counter()
     if first_token_time is None:

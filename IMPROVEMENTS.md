@@ -36,3 +36,16 @@ Result: `time_to_first_token_ms` now reflects true time-to-first-token (model wa
 - **Frontend error handling** (`frontend/src/App.jsx`): The streaming panel now checks `resp.ok` immediately after `await fetchPromise`; a non-2xx response reads the JSON `detail` field and shows it as an error message (loading state cleared). Inside the SSE parse loop, `payload.error` is checked first; on match, the placeholder assistant message is replaced with the error text and the read loop exits via a labelled `break outer`.
 
 **Files changed:** `backend/main.py` (`chat_stream` endpoint), `frontend/src/App.jsx` (streaming panel handler in `handleSubmit`).
+
+## Batch endpoint error handling (2026-06-24)
+
+**Problem:** `/chat/batch` had no exception handling around its httpx calls. A connection failure, timeout, or bad HTTP status from Ollama propagated as an unhandled exception, producing a raw 500 traceback in the response body with no actionable detail for the client.
+
+**Fix:** The httpx block in `chat_batch` is now wrapped in `try/except` for the three failure modes:
+- `httpx.ConnectError` → `502` with `"Cannot reach Ollama at <url>: <reason>"`
+- `httpx.TimeoutException` → `504` with `"Ollama at <url> timed out after 120 s"`
+- `httpx.HTTPStatusError` → `502` with Ollama's status code and first 200 chars of response body
+
+These raise `HTTPException` so FastAPI serialises them as `{"detail": "..."}` JSON with the correct HTTP status — matching the error contract already established by the stream endpoint's pre-stream probe.
+
+**Files changed:** `backend/main.py` (`chat_batch` endpoint only).
