@@ -74,6 +74,19 @@ These raise `HTTPException` so FastAPI serialises them as `{"detail": "..."}` JS
 
 **Files changed:** `frontend/src/App.jsx` only.
 
+## Runtime model selection (2026-06-24)
+
+**Problem:** The model used for inference was fixed at startup via `OLLAMA_MODEL` in `.env`. Switching models required editing the env file and restarting the backend — not practical for quick experiments comparing model speed or quality.
+
+**Fix:**
+- **Backend** (`backend/main.py`): New `GET /models` endpoint proxies Ollama's `GET /api/tags`, returning `{"models": [...names], "default": OLLAMA_MODEL}`. Both `chat_batch` and `chat_stream` now accept an optional `model` field on `ChatRequest` (Pydantic `str | None = None`) and pass `req.model or OLLAMA_MODEL` to Ollama — so the env default still applies when no model is sent.
+- **Frontend** (`frontend/src/App.jsx`): On mount, fetches `/models` and populates `availableModels` / `selectedModel` state. A `<select>` element is rendered in the header (right of the Peak/Reset controls) listing all installed Ollama models; the env-configured default is pre-selected. Each request body now includes `model: selectedModel`. The selector is disabled while any panel is loading to prevent a mid-stream model switch.
+- **Vite proxy** (`frontend/vite.config.js`): `/models` added to the proxy table so the dev server forwards it to the backend.
+
+**Behavior:** Users can switch models from the header without restarting. If only one model is installed the selector still renders but does nothing interesting. If Ollama is unreachable on mount the selector is simply hidden (empty `availableModels`).
+
+**Files changed:** `backend/main.py`, `frontend/src/App.jsx`, `frontend/vite.config.js`.
+
 ## Panel count change confirmation (2026-06-24)
 
 **Problem:** Changing the panel count selector immediately wiped all conversation history with no warning. Mid-conversation, this was easy to trigger accidentally.

@@ -33,11 +33,27 @@ class HistoryMessage(BaseModel):
 class ChatRequest(BaseModel):
     message: str
     history: list[HistoryMessage] = []
+    model: str | None = None
 
 
 @app.get("/health")
 async def health():
     return {"status": "ok", "model": OLLAMA_MODEL, "ollama_url": OLLAMA_BASE_URL}
+
+
+@app.get("/models")
+async def models():
+    """Return available Ollama models from /api/tags."""
+    url = f"{OLLAMA_BASE_URL}/api/tags"
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            data = resp.json()
+            names = [m["name"] for m in data.get("models", [])]
+            return {"models": names, "default": OLLAMA_MODEL}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Cannot reach Ollama: {e}")
 
 
 @app.get("/stats")
@@ -75,7 +91,7 @@ async def chat_batch(req: ChatRequest):
     url = f"{OLLAMA_BASE_URL}/api/chat"
     messages = [{"role": m.role, "content": m.content} for m in req.history]
     messages.append({"role": "user", "content": req.message})
-    payload = {"model": OLLAMA_MODEL, "messages": messages, "stream": True}
+    payload = {"model": req.model or OLLAMA_MODEL, "messages": messages, "stream": True}
 
     t_start = time.perf_counter()
     first_token_time = None
@@ -117,7 +133,7 @@ async def chat_stream(req: ChatRequest):
     url = f"{OLLAMA_BASE_URL}/api/chat"
     messages = [{"role": m.role, "content": m.content} for m in req.history]
     messages.append({"role": "user", "content": req.message})
-    payload = {"model": OLLAMA_MODEL, "messages": messages, "stream": True}
+    payload = {"model": req.model or OLLAMA_MODEL, "messages": messages, "stream": True}
 
     # Probe Ollama before committing to StreamingResponse so pre-stream
     # errors can return a real HTTP error status instead of a silent 200.

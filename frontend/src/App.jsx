@@ -3,6 +3,12 @@ import { useState, useRef, useEffect, useCallback } from 'react'
 const API_BASE = '/chat'
 const PANEL_COUNTS = [2, 4, 6, 8]
 
+async function fetchModels() {
+  const resp = await fetch('/models')
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+  return resp.json()
+}
+
 function ChatMessage({ role, text, truncated }) {
   return (
     <div className={`flex ${role === 'user' ? 'justify-end' : 'justify-start'} mb-2`}>
@@ -86,8 +92,20 @@ export default function App() {
   const [panels, setPanels] = useState(() => initPanels(2))
   const [vramStats, setVramStats] = useState({ current: 0, peak: 0 })
   const [pendingCount, setPendingCount] = useState(null)
+  const [availableModels, setAvailableModels] = useState([])
+  const [selectedModel, setSelectedModel] = useState('')
   const abortRef = useRef(null)
   const pollRef = useRef(null)
+
+  // Fetch available models on mount
+  useEffect(() => {
+    fetchModels()
+      .then(({ models, default: def }) => {
+        setAvailableModels(models)
+        setSelectedModel(def || models[0] || '')
+      })
+      .catch(() => {})
+  }, [])
 
   const anyLoading = panels.some((p) => p.loading)
   const half = panelCount / 2
@@ -221,7 +239,7 @@ export default function App() {
           fetch(`${API_BASE}/${endpoint}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message: msg, history: panelHistories[i] }),
+            body: JSON.stringify({ message: msg, history: panelHistories[i], model: selectedModel || undefined }),
             signal: controller.signal,
           })
         )
@@ -331,7 +349,7 @@ export default function App() {
 
       await Promise.all(promises)
     },
-    [input, panelCount, half, panels, updatePanel],
+    [input, panelCount, half, panels, updatePanel, selectedModel],
   )
 
   // Grid layout: batch panels on left, stream panels on right
@@ -365,6 +383,18 @@ export default function App() {
           >
             Reset Peak
           </button>
+          {availableModels.length > 0 && (
+            <select
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              disabled={anyLoading}
+              className="rounded-lg bg-gray-800 border border-gray-700 px-2 py-1 text-[10px] text-gray-200 outline-none focus:ring-1 focus:ring-indigo-500 transition cursor-pointer"
+            >
+              {availableModels.map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </select>
+          )}
         </div>
       </header>
 

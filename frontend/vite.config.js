@@ -9,6 +9,7 @@ export default defineConfig({
       '/chat': 'http://localhost:8001',
       '/health': 'http://localhost:8001',
       '/stats': 'http://localhost:8001',
+      '/models': 'http://localhost:8001',
     },
   },
 })
