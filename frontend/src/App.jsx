@@ -210,6 +210,19 @@ export default function App() {
         return (async () => {
           try {
             const resp = await fetchPromise
+
+            if (!resp.ok) {
+              let errMsg = `HTTP ${resp.status}`
+              try {
+                const errJson = await resp.json()
+                if (errJson.detail) errMsg = errJson.detail
+              } catch {}
+              updatePanel(i, (p) => ({
+                messages: [...p.messages, { role: 'assistant', text: `Error: ${errMsg}` }],
+              }))
+              return
+            }
+
             const reader = resp.body.getReader()
             const decoder = new TextDecoder()
             let fullText = ''
@@ -221,7 +234,7 @@ export default function App() {
             }))
 
             let buffer = ''
-            while (true) {
+            outer: while (true) {
               const { done, value } = await reader.read()
               if (done) break
 
@@ -232,6 +245,16 @@ export default function App() {
               for (const line of lines) {
                 if (!line.startsWith('data: ')) continue
                 const payload = JSON.parse(line.slice(6))
+
+                if (payload.error) {
+                  updatePanel(i, (p) => {
+                    const msgs = [...p.messages]
+                    msgs[msgs.length - 1] = { role: 'assistant', text: `Error: ${payload.error}` }
+                    return { messages: msgs }
+                  })
+                  break outer
+                }
+
                 fullText += payload.token
                 latestTiming = {
                   ttft: payload.time_to_first_token_ms,

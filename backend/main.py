@@ -3,7 +3,7 @@ import time
 import json
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -112,31 +112,47 @@ async def chat_stream(req: ChatRequest):
     messages.append({"role": "user", "content": req.message})
     payload = {"model": OLLAMA_MODEL, "messages": messages, "stream": True}
 
+    # Probe Ollama before committing to StreamingResponse so pre-stream
+    # errors can return a real HTTP error status instead of a silent 200.
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as probe:
+            r = await probe.get(f"{OLLAMA_BASE_URL}/api/tags")
+            r.raise_for_status()
+    except httpx.ConnectError as exc:
+        raise HTTPException(status_code=502, detail=f"Cannot reach Ollama at {OLLAMA_BASE_URL}: {exc}")
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail=f"Ollama at {OLLAMA_BASE_URL} timed out")
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=502, detail=f"Ollama returned {exc.response.status_code}")
+
     async def generate():
         t_start = time.perf_counter()
         first_token_time = None
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            async with client.stream("POST", url, json=payload) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line:
-                        continue
-                    chunk = json.loads(line)
-                    token = chunk.get("message", {}).get("content", "")
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                async with client.stream("POST", url, json=payload) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        chunk = json.loads(line)
+                        token = chunk.get("message", {}).get("content", "")
 
-                    now = time.perf_counter()
-                    if first_token_time is None:
-                        first_token_time = now
+                        now = time.perf_counter()
+                        if first_token_time is None:
+                            first_token_time = now
 
-                    event_data = {
-                        "token": token,
-                        "done": chunk.get("done", False),
-                        "time_to_first_token_ms": round(
-                            (first_token_time - t_start) * 1000, 1
-                        ),
-                        "time_to_last_token_ms": round((now - t_start) * 1000, 1),
-                    }
-                    yield f"data: {json.dumps(event_data)}\n\n"
+                        event_data = {
+                            "token": token,
+                            "done": chunk.get("done", False),
+                            "time_to_first_token_ms": round(
+                                (first_token_time - t_start) * 1000, 1
+                            ),
+                            "time_to_last_token_ms": round((now - t_start) * 1000, 1),
+                        }
+                        yield f"data: {json.dumps(event_data)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'error': str(exc), 'done': True})}\n\n"
 
     return StreamingResponse(generate(), media_type="text/event-stream")

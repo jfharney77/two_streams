@@ -25,3 +25,14 @@ Result: `time_to_first_token_ms` now reflects true time-to-first-token (model wa
 **Behavior:** Each panel now supports genuine multi-turn dialogue. You can ask a follow-up in the input box and each panel will answer with awareness of everything said in that panel so far. Panels with the same index position across batch/stream see identical history (since they started from the same initial state), but diverge if their responses differ across turns — which is expected.
 
 **Files changed:** `backend/main.py` (both endpoints + new model), `frontend/src/App.jsx` (`handleSubmit` + deps).
+
+## Streaming error visibility (2026-06-24)
+
+**Problem:** `/chat/stream` returned `StreamingResponse(generate(), ...)` immediately, before any Ollama I/O happened. If Ollama was unreachable or returned an error, the client had already received HTTP 200 and the error was silently swallowed — the streaming panel just hung or closed with no content. Separately, mid-stream failures (connection drop, timeout after tokens started) had no way to surface back to the client.
+
+**Fix:**
+- **Pre-stream validation** (`backend/main.py`): Before constructing `StreamingResponse`, a quick probe hits Ollama's `/api/tags` endpoint (5 s timeout). `ConnectError` → `502`, `TimeoutException` → `504`, bad HTTP status → `502`. These are raised as `HTTPException` so FastAPI returns a real error response the client can act on.
+- **Mid-stream SSE error events** (`backend/main.py`): The `generate()` body is wrapped in `try/except`. On any exception after streaming has started (the HTTP 200 is already sent), the generator yields `data: {"error": "...", "done": true}\n\n` so the client knows the stream ended abnormally.
+- **Frontend error handling** (`frontend/src/App.jsx`): The streaming panel now checks `resp.ok` immediately after `await fetchPromise`; a non-2xx response reads the JSON `detail` field and shows it as an error message (loading state cleared). Inside the SSE parse loop, `payload.error` is checked first; on match, the placeholder assistant message is replaced with the error text and the read loop exits via a labelled `break outer`.
+
+**Files changed:** `backend/main.py` (`chat_stream` endpoint), `frontend/src/App.jsx` (streaming panel handler in `handleSubmit`).
