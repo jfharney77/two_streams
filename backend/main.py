@@ -25,8 +25,14 @@ app.add_middleware(
 )
 
 
+class HistoryMessage(BaseModel):
+    role: str
+    content: str
+
+
 class ChatRequest(BaseModel):
     message: str
+    history: list[HistoryMessage] = []
 
 
 @app.get("/health")
@@ -66,10 +72,10 @@ async def stats():
 @app.post("/chat/batch")
 async def chat_batch(req: ChatRequest):
     """Return full response as one JSON, but stream internally to capture true TTFT."""
-    url = f"{OLLAMA_BASE_URL}/api/generate"
-    # Use stream: True so we can timestamp the first token; buffer everything
-    # and return a single response so callers see one JSON blob (batch semantics).
-    payload = {"model": OLLAMA_MODEL, "prompt": req.message, "stream": True}
+    url = f"{OLLAMA_BASE_URL}/api/chat"
+    messages = [{"role": m.role, "content": m.content} for m in req.history]
+    messages.append({"role": "user", "content": req.message})
+    payload = {"model": OLLAMA_MODEL, "messages": messages, "stream": True}
 
     t_start = time.perf_counter()
     first_token_time = None
@@ -82,13 +88,12 @@ async def chat_batch(req: ChatRequest):
                 if not line:
                     continue
                 chunk = json.loads(line)
-                token = chunk.get("response", "")
+                token = chunk.get("message", {}).get("content", "")
                 if token and first_token_time is None:
                     first_token_time = time.perf_counter()
                 tokens.append(token)
 
     t_end = time.perf_counter()
-    # Fallback: if model returned no tokens, TTFT == TTLT
     if first_token_time is None:
         first_token_time = t_end
 
@@ -102,8 +107,10 @@ async def chat_batch(req: ChatRequest):
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest):
     """Stream tokens from Ollama, prepending timing metadata as SSE."""
-    url = f"{OLLAMA_BASE_URL}/api/generate"
-    payload = {"model": OLLAMA_MODEL, "prompt": req.message, "stream": True}
+    url = f"{OLLAMA_BASE_URL}/api/chat"
+    messages = [{"role": m.role, "content": m.content} for m in req.history]
+    messages.append({"role": "user", "content": req.message})
+    payload = {"model": OLLAMA_MODEL, "messages": messages, "stream": True}
 
     async def generate():
         t_start = time.perf_counter()
@@ -116,7 +123,7 @@ async def chat_stream(req: ChatRequest):
                     if not line:
                         continue
                     chunk = json.loads(line)
-                    token = chunk.get("response", "")
+                    token = chunk.get("message", {}).get("content", "")
 
                     now = time.perf_counter()
                     if first_token_time is None:

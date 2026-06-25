@@ -150,6 +150,12 @@ export default function App() {
 
       const userMsg = { role: 'user', text: msg }
 
+      // Snapshot each panel's conversation history before mutating state.
+      // Convert internal {role, text} → {role, content} for the Ollama /api/chat format.
+      const panelHistories = panels.map((p) =>
+        p.messages.map((m) => ({ role: m.role, content: m.text }))
+      )
+
       // Reset all panels: add user message, clear timing, set loading
       setPanels((prev) =>
         prev.map((p) => ({
@@ -168,7 +174,7 @@ export default function App() {
           fetch(`${API_BASE}/${endpoint}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message: msg }),
+            body: JSON.stringify({ message: msg, history: panelHistories[i] }),
             signal: controller.signal,
           })
         )
@@ -252,7 +258,7 @@ export default function App() {
 
       await Promise.all(promises)
     },
-    [input, panelCount, half, updatePanel],
+    [input, panelCount, half, panels, updatePanel],
   )
 
   // Grid layout: batch panels on left, stream panels on right
