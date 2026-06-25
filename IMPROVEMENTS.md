@@ -113,3 +113,16 @@ These raise `HTTPException` so FastAPI serialises them as `{"detail": "..."}` JS
 - In `handleSubmit`, per-panel prefixes are snapshotted as `panelPrefixes` before any `await`. For each fetch, `effectiveMsg = prefix ? \`${prefix}\n\n${msg}\` : msg`. The user message appended to the visible chat history remains the raw shared `msg`, so prefixes are invisible in the conversation bubbles.
 
 **Files changed:** `frontend/src/App.jsx` only.
+
+## Configurable CORS origins (2026-06-24)
+
+**Problem:** `allow_origins=["*"]` was hardcoded in `backend/main.py` with no way to restrict it for deployments. Additionally, pairing `allow_credentials=True` with `allow_origins=["*"]` violates the CORS spec — browsers reject credentialed wildcard responses (latent bug, harmless only because the frontend sends no credentials).
+
+**Fix (`backend/main.py`, `backend/.env.example`):**
+
+- `CORS_ORIGINS` env var added (default `*`). Parsed at startup: a single `*` stays as-is; otherwise the value is split on commas into a list of specific origins.
+- `allow_credentials` is derived automatically: `False` when using wildcard (spec-correct), `True` when specific origins are provided.
+- `.env.example` documents the new variable with an inline comment explaining the wildcard/credentials constraint.
+- Local-dev behavior is unchanged — `CORS_ORIGINS` unset defaults to `*`.
+
+**Files changed:** `backend/main.py`, `backend/.env.example`.
