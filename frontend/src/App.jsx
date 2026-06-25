@@ -3,7 +3,7 @@ import { useState, useRef, useEffect, useCallback } from 'react'
 const API_BASE = '/chat'
 const PANEL_COUNTS = [2, 4, 6, 8]
 
-function ChatMessage({ role, text }) {
+function ChatMessage({ role, text, truncated }) {
   return (
     <div className={`flex ${role === 'user' ? 'justify-end' : 'justify-start'} mb-2`}>
       <div
@@ -11,9 +11,12 @@ function ChatMessage({ role, text }) {
           role === 'user'
             ? 'bg-indigo-600 text-white rounded-br-md'
             : 'bg-gray-800 text-gray-100 rounded-bl-md'
-        }`}
+        } ${truncated ? 'opacity-40' : ''}`}
       >
         {text}
+        {truncated && (
+          <span className="ml-1.5 text-[9px] text-gray-400 italic font-medium not-italic">[interrupted]</span>
+        )}
       </div>
     </div>
   )
@@ -61,7 +64,7 @@ function ChatPanel({ title, messages, timing, loading, isBatch }) {
           <p className="text-gray-600 text-[10px] text-center mt-4">Waiting…</p>
         )}
         {messages.map((m, i) => (
-          <ChatMessage key={i} role={m.role} text={m.text} />
+          <ChatMessage key={i} role={m.role} text={m.text} truncated={m.truncated} />
         ))}
       </div>
       <TimingBar ttft={timing.ttft} ttlt={timing.ttlt} loading={loading} />
@@ -154,18 +157,37 @@ export default function App() {
       const userMsg = { role: 'user', text: msg }
 
       // Snapshot each panel's conversation history before mutating state.
-      // Convert internal {role, text} → {role, content} for the Ollama /api/chat format.
-      const panelHistories = panels.map((p) =>
-        p.messages.map((m) => ({ role: m.role, content: m.text }))
-      )
+      // Skip truncated messages and any user turn whose following assistant reply is
+      // truncated or missing (aborted batch with no response yet).
+      const panelHistories = panels.map((p) => {
+        const history = []
+        const msgs = p.messages
+        for (let j = 0; j < msgs.length; j++) {
+          const m = msgs[j]
+          if (m.truncated) continue
+          if (m.role === 'user') {
+            const next = msgs[j + 1]
+            if (!next || next.truncated) continue
+          }
+          history.push({ role: m.role, content: m.text })
+        }
+        return history
+      })
 
-      // Reset all panels: add user message, clear timing, set loading
+      // Reset all panels: mark any in-progress partial assistant message as truncated,
+      // then add the new user message and reset timing/loading.
       setPanels((prev) =>
-        prev.map((p) => ({
-          messages: [...p.messages, userMsg],
-          timing: { ttft: null, ttlt: null },
-          loading: true,
-        }))
+        prev.map((p) => {
+          const msgs = [...p.messages]
+          if (p.loading && msgs.length > 0 && msgs[msgs.length - 1].role === 'assistant') {
+            msgs[msgs.length - 1] = { ...msgs[msgs.length - 1], truncated: true }
+          }
+          return {
+            messages: [...msgs, userMsg],
+            timing: { ttft: null, ttlt: null },
+            loading: true,
+          }
+        })
       )
 
       // Fire ALL fetches immediately before any await
@@ -201,11 +223,14 @@ export default function App() {
               }))
             })
             .catch((err) => {
-              if (err.name !== 'AbortError')
+              if (err.name === 'AbortError') {
+                updatePanel(i, () => ({ loading: false }))
+              } else {
                 updatePanel(i, (p) => ({
                   messages: [...p.messages, { role: 'assistant', text: `Error: ${err.message}` }],
                   loading: false,
                 }))
+              }
             })
         }
 

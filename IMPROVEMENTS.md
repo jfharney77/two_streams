@@ -60,3 +60,16 @@ Result: `time_to_first_token_ms` now reflects true time-to-first-token (model wa
 These raise `HTTPException` so FastAPI serialises them as `{"detail": "..."}` JSON with the correct HTTP status — matching the error contract already established by the stream endpoint's pre-stream probe.
 
 **Files changed:** `backend/main.py` (`chat_batch` endpoint only).
+
+## Interrupted-stream marking (2026-06-24)
+
+**Problem:** When a new prompt was submitted while panels were still generating, the in-flight requests were aborted via `AbortController`. Streaming panels showed a partial assistant message with no indication it was cut off; that partial text was then included verbatim in the next request's history, polluting the model's context with a mid-sentence fragment.
+
+**Fix (frontend only, `frontend/src/App.jsx`):**
+
+- **Truncated flag**: The `setPanels` reset at the start of each submit now checks each panel. If the panel was `loading` and its last message is an assistant message, that message is stamped `truncated: true` before the new user message is appended. This happens atomically in the same state update, so there is no race window.
+- **`[interrupted]` label**: `ChatMessage` now accepts a `truncated` prop. When set, the bubble renders at 40% opacity and appends a dim `[interrupted]` badge after the text so the user can see at a glance which responses were cut short.
+- **History filtering**: `panelHistories` (snapshotted before each submit) now walks the message list and skips any message with `truncated: true`, plus any `user` message whose following message is truncated or absent (covers both stream aborts, which leave a partial assistant message, and batch aborts, which leave a dangling user turn with no response).
+- **Batch loading leak fix**: The batch `.catch` handler previously swallowed `AbortError` entirely, leaving `loading: true` on the panel forever (masked only because a new submit resets it). It now calls `updatePanel(i, () => ({ loading: false }))` on abort to clear the flag correctly.
+
+**Files changed:** `frontend/src/App.jsx` only.
