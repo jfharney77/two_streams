@@ -100,3 +100,16 @@ These raise `HTTPException` so FastAPI serialises them as `{"detail": "..."}` JS
 - Confirming calls `applyCountChange`, which sets `panelCount`, resets all panels, and clears `pendingCount`.
 
 **Files changed:** `frontend/src/App.jsx` only.
+
+## Per-panel prompt prefix (2026-06-24)
+
+**Feature:** Each panel has an independent prompt prefix — a snippet of text (persona, instruction, few-shot example, etc.) that is silently prepended to the shared message before being sent to the backend. This allows side-by-side comparison of how the same base prompt behaves under different system-style instructions, without cluttering the chat history.
+
+**Implementation (`frontend/src/App.jsx` only):**
+
+- `prefix: ''` and `prefixOpen: false` added to `initPanels`. `prefix` persists across submissions (the `setPanels` reset in `handleSubmit` now carries `p.prefix` / `p.prefixOpen` forward). Prefix resets only when the panel count changes.
+- `handlePrefixChange(idx, val)` and `handleTogglePrefix(idx)` callbacks use `updatePanel` to update individual panels.
+- Each `ChatPanel` receives `prefix`, `prefixOpen`, `onPrefixChange`, `onTogglePrefix`. A small `▸ prefix` / `▾ prefix` toggle button sits in the panel header alongside the title; it turns indigo and shows a `•` indicator when the editor is collapsed but the prefix is non-empty. When open, a 2-row textarea appears below the header bar (collapsible).
+- In `handleSubmit`, per-panel prefixes are snapshotted as `panelPrefixes` before any `await`. For each fetch, `effectiveMsg = prefix ? \`${prefix}\n\n${msg}\` : msg`. The user message appended to the visible chat history remains the raw shared `msg`, so prefixes are invisible in the conversation bubbles.
+
+**Files changed:** `frontend/src/App.jsx` only.

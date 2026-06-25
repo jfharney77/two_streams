@@ -47,7 +47,7 @@ function TimingBar({ ttft, ttlt, loading }) {
   )
 }
 
-function ChatPanel({ title, messages, timing, loading, isBatch }) {
+function ChatPanel({ title, messages, timing, loading, isBatch, prefix, prefixOpen, onPrefixChange, onTogglePrefix }) {
   const scrollRef = useRef(null)
 
   useEffect(() => {
@@ -61,10 +61,32 @@ function ChatPanel({ title, messages, timing, loading, isBatch }) {
       <div className="px-3 py-1.5 text-xs font-semibold bg-gray-800/80 border-b border-gray-700 flex items-center gap-1.5 shrink-0">
         <span className={isBatch ? 'text-blue-400' : 'text-purple-400'}>●</span>
         <span className="truncate">{title}</span>
+        <button
+          onClick={onTogglePrefix}
+          title="Toggle prompt prefix"
+          className={`ml-auto text-[9px] px-1.5 py-0.5 rounded border transition ${
+            prefixOpen || prefix
+              ? 'border-indigo-600 text-indigo-400 bg-indigo-900/30 hover:bg-indigo-900/50'
+              : 'border-gray-700 text-gray-500 hover:text-gray-300 hover:border-gray-500'
+          }`}
+        >
+          {prefixOpen ? '▾ prefix' : '▸ prefix'}{prefix && !prefixOpen ? ' •' : ''}
+        </button>
         {loading && (
-          <span className="ml-auto inline-block h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+          <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
         )}
       </div>
+      {prefixOpen && (
+        <div className="shrink-0 border-b border-gray-700/60 bg-gray-800/40 px-2 py-1.5">
+          <textarea
+            value={prefix}
+            onChange={(e) => onPrefixChange(e.target.value)}
+            placeholder="Prompt prefix (prepended before shared message, not shown in history)…"
+            rows={2}
+            className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2 py-1.5 text-[10px] text-gray-200 placeholder-gray-600 outline-none focus:ring-1 focus:ring-indigo-500 resize-none leading-relaxed"
+          />
+        </div>
+      )}
       <div ref={scrollRef} className="flex-1 overflow-y-auto p-2 space-y-1 min-h-0">
         {messages.length === 0 && (
           <p className="text-gray-600 text-[10px] text-center mt-4">Waiting…</p>
@@ -83,6 +105,8 @@ function initPanels(count) {
     messages: [],
     timing: { ttft: null, ttlt: null },
     loading: false,
+    prefix: '',
+    prefixOpen: false,
   }))
 }
 
@@ -182,6 +206,14 @@ export default function App() {
     })
   }, [])
 
+  const handlePrefixChange = useCallback((idx, val) => {
+    updatePanel(idx, () => ({ prefix: val }))
+  }, [updatePanel])
+
+  const handleTogglePrefix = useCallback((idx) => {
+    updatePanel(idx, (p) => ({ prefixOpen: !p.prefixOpen }))
+  }, [updatePanel])
+
   const handleSubmit = useCallback(
     async (e) => {
       e.preventDefault()
@@ -195,6 +227,7 @@ export default function App() {
       abortRef.current = controller
 
       const userMsg = { role: 'user', text: msg }
+      const panelPrefixes = panels.map((p) => p.prefix.trim())
 
       // Snapshot each panel's conversation history before mutating state.
       // Skip truncated messages and any user turn whose following assistant reply is
@@ -226,6 +259,8 @@ export default function App() {
             messages: [...msgs, userMsg],
             timing: { ttft: null, ttlt: null },
             loading: true,
+            prefix: p.prefix,
+            prefixOpen: p.prefixOpen,
           }
         })
       )
@@ -235,11 +270,12 @@ export default function App() {
       for (let i = 0; i < panelCount; i++) {
         const isBatch = i < half
         const endpoint = isBatch ? 'batch' : 'stream'
+        const effectiveMsg = panelPrefixes[i] ? `${panelPrefixes[i]}\n\n${msg}` : msg
         fetches.push(
           fetch(`${API_BASE}/${endpoint}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message: msg, history: panelHistories[i], model: selectedModel || undefined }),
+            body: JSON.stringify({ message: effectiveMsg, history: panelHistories[i], model: selectedModel || undefined }),
             signal: controller.signal,
           })
         )
@@ -472,6 +508,10 @@ export default function App() {
                 timing={p.timing}
                 loading={p.loading}
                 isBatch={true}
+                prefix={p.prefix}
+                prefixOpen={p.prefixOpen}
+                onPrefixChange={(val) => handlePrefixChange(i, val)}
+                onTogglePrefix={() => handleTogglePrefix(i)}
               />
             ))}
           </div>
@@ -494,6 +534,10 @@ export default function App() {
                 timing={p.timing}
                 loading={p.loading}
                 isBatch={false}
+                prefix={p.prefix}
+                prefixOpen={p.prefixOpen}
+                onPrefixChange={(val) => handlePrefixChange(half + i, val)}
+                onTogglePrefix={() => handleTogglePrefix(half + i)}
               />
             ))}
           </div>
