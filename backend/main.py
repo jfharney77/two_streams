@@ -65,21 +65,36 @@ async def stats():
 
 @app.post("/chat/batch")
 async def chat_batch(req: ChatRequest):
-    """Send prompt to Ollama and return the full response at once with timing info."""
+    """Return full response as one JSON, but stream internally to capture true TTFT."""
     url = f"{OLLAMA_BASE_URL}/api/generate"
-    payload = {"model": OLLAMA_MODEL, "prompt": req.message, "stream": False}
+    # Use stream: True so we can timestamp the first token; buffer everything
+    # and return a single response so callers see one JSON blob (batch semantics).
+    payload = {"model": OLLAMA_MODEL, "prompt": req.message, "stream": True}
 
     t_start = time.perf_counter()
+    first_token_time = None
+    tokens: list[str] = []
+
     async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(url, json=payload)
-        resp.raise_for_status()
+        async with client.stream("POST", url, json=payload) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line:
+                    continue
+                chunk = json.loads(line)
+                token = chunk.get("response", "")
+                if token and first_token_time is None:
+                    first_token_time = time.perf_counter()
+                tokens.append(token)
 
     t_end = time.perf_counter()
-    data = resp.json()
+    # Fallback: if model returned no tokens, TTFT == TTLT
+    if first_token_time is None:
+        first_token_time = t_end
 
     return {
-        "response": data.get("response", ""),
-        "time_to_first_token_ms": round((t_end - t_start) * 1000, 1),
+        "response": "".join(tokens),
+        "time_to_first_token_ms": round((first_token_time - t_start) * 1000, 1),
         "time_to_last_token_ms": round((t_end - t_start) * 1000, 1),
     }
 
