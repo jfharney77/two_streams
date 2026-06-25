@@ -114,6 +114,14 @@ These raise `HTTPException` so FastAPI serialises them as `{"detail": "..."}` JS
 
 **Files changed:** `frontend/src/App.jsx` only.
 
+## PowerPoint slide deck (2026-06-25)
+
+Added `build_deck.py` (python-pptx) — generates `two_streams.pptx`, an 8-slide 16:9 deck per
+`POWERPOINT_SPEC.md`. Run `python3 build_deck.py` from the project root to (re-)generate the file.
+Slides: Title → The Question → What It Is → Metrics → Architecture → Edge Cases → Demo → Closing.
+Color scheme mirrors the app's dark-navy/sky-blue palette; all content sourced from `CLAUDE.md`
+and `IMPROVEMENTS.md`.
+
 ## Configurable CORS origins (2026-06-24)
 
 **Problem:** `allow_origins=["*"]` was hardcoded in `backend/main.py` with no way to restrict it for deployments. Additionally, pairing `allow_credentials=True` with `allow_origins=["*"]` violates the CORS spec — browsers reject credentialed wildcard responses (latent bug, harmless only because the frontend sends no credentials).

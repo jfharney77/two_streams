@@ -287,7 +287,15 @@ export default function App() {
 
         if (isBatch) {
           return fetchPromise
-            .then((r) => r.json())
+            .then((r) => {
+              if (!r.ok) {
+                return r
+                  .json()
+                  .catch(() => ({}))
+                  .then((e) => Promise.reject(new Error(e.detail || `HTTP ${r.status}`)))
+              }
+              return r.json()
+            })
             .then((data) => {
               updatePanel(i, (p) => ({
                 messages: [...p.messages, { role: 'assistant', text: data.response }],
