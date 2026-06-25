@@ -85,11 +85,13 @@ export default function App() {
   const [panelCount, setPanelCount] = useState(2)
   const [panels, setPanels] = useState(() => initPanels(2))
   const [vramStats, setVramStats] = useState({ current: 0, peak: 0 })
+  const [pendingCount, setPendingCount] = useState(null)
   const abortRef = useRef(null)
   const pollRef = useRef(null)
 
   const anyLoading = panels.some((p) => p.loading)
   const half = panelCount / 2
+  const hasMessages = panels.some((p) => p.messages.length > 0)
 
   const resetPeak = useCallback(() => {
     setVramStats((prev) => ({ ...prev, peak: 0 }))
@@ -128,10 +130,30 @@ export default function App() {
     }
   }, [anyLoading])
 
-  const handleCountChange = useCallback((e) => {
-    const n = Number(e.target.value)
+  const applyCountChange = useCallback((n) => {
     setPanelCount(n)
     setPanels(initPanels(n))
+    setPendingCount(null)
+  }, [])
+
+  const handleCountChange = useCallback(
+    (e) => {
+      const n = Number(e.target.value)
+      if (!hasMessages) {
+        applyCountChange(n)
+      } else {
+        setPendingCount(n)
+      }
+    },
+    [hasMessages, applyCountChange],
+  )
+
+  const confirmCountChange = useCallback(() => {
+    if (pendingCount !== null) applyCountChange(pendingCount)
+  }, [pendingCount, applyCountChange])
+
+  const cancelCountChange = useCallback(() => {
+    setPendingCount(null)
   }, [])
 
   const updatePanel = useCallback((idx, updater) => {
@@ -352,7 +374,7 @@ export default function App() {
         className="flex items-center gap-3 px-6 py-3 bg-gray-900/50 border-b border-gray-800 shrink-0"
       >
         <select
-          value={panelCount}
+          value={pendingCount ?? panelCount}
           onChange={handleCountChange}
           disabled={anyLoading}
           className="rounded-xl bg-gray-800 border border-gray-700 px-3 py-2.5 text-sm text-gray-100 outline-none focus:ring-2 focus:ring-indigo-500 transition cursor-pointer"
@@ -379,6 +401,27 @@ export default function App() {
           Send
         </button>
       </form>
+
+      {/* Panel count confirmation banner */}
+      {pendingCount !== null && (
+        <div className="flex items-center gap-3 px-6 py-2 bg-amber-950/60 border-b border-amber-700/50 shrink-0 text-xs">
+          <span className="text-amber-300">
+            Switch to <span className="font-semibold">{pendingCount} panels</span>? This will clear all conversation history.
+          </span>
+          <button
+            onClick={confirmCountChange}
+            className="rounded-lg bg-amber-600 hover:bg-amber-500 px-3 py-1 font-medium text-white transition"
+          >
+            Confirm
+          </button>
+          <button
+            onClick={cancelCountChange}
+            className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-1 font-medium text-gray-200 transition"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
 
       {/* Panel grid */}
       <div className="flex flex-1 gap-3 p-3 min-h-0 overflow-hidden">

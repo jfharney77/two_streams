@@ -73,3 +73,17 @@ These raise `HTTPException` so FastAPI serialises them as `{"detail": "..."}` JS
 - **Batch loading leak fix**: The batch `.catch` handler previously swallowed `AbortError` entirely, leaving `loading: true` on the panel forever (masked only because a new submit resets it). It now calls `updatePanel(i, () => ({ loading: false }))` on abort to clear the flag correctly.
 
 **Files changed:** `frontend/src/App.jsx` only.
+
+## Panel count change confirmation (2026-06-24)
+
+**Problem:** Changing the panel count selector immediately wiped all conversation history with no warning. Mid-conversation, this was easy to trigger accidentally.
+
+**Fix (frontend only, `frontend/src/App.jsx`):**
+
+- `hasMessages` derived value tracks whether any panel has at least one message.
+- `handleCountChange` now branches: if panels are empty, the count changes immediately (same as before). If any panel has messages, the new count is stored in a `pendingCount` state instead.
+- While `pendingCount` is set, an inline amber confirmation banner renders between the input form and the panel grid. The banner names the target count and offers **Confirm** / **Cancel** buttons.
+- The select visually reflects `pendingCount` (shows the requested value) while the banner is shown; cancelling restores it to the current `panelCount`.
+- Confirming calls `applyCountChange`, which sets `panelCount`, resets all panels, and clears `pendingCount`.
+
+**Files changed:** `frontend/src/App.jsx` only.
