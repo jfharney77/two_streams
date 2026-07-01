@@ -160,3 +160,16 @@ and `IMPROVEMENTS.md`.
 **Unchanged:** batch panels, abort handling, history snapshotting, VRAM polling, and prefix logic all behave exactly as before. On slow models the rAF simply carries at most one token per frame — no visible difference.
 
 **Files changed:** `frontend/src/App.jsx` (`handleSubmit` streaming branch + new refs/callbacks).
+
+## Cancel orphaned Ollama generations on abort (CRITIQUE_SPEC_3, 2026-07-01)
+
+**Problem:** When a new prompt was submitted before the previous one finished (the primary usage pattern), the frontend's `abortRef.current.abort()` only tore down the browser→FastAPI connection. Server-side, both endpoints kept consuming the full Ollama response: the streaming `generate()` generator had no `request` parameter and no disconnect check, and the batch loop ran start-to-finish. Ollama serialises generation per GPU, so orphaned sessions queued ahead of the new prompt and inflated its TTFT/TTLT — corrupting the exact metrics the demo exists to show. At 4–8 panels this compounded (up to 8 orphans blocking 8 new requests).
+
+**Fix (`backend/main.py`, server-side only per the spec):**
+- Imported `Request` from `fastapi`.
+- `chat_stream(req)` → `chat_stream(req, request)`; the nested `generate()` closure now closes over `request`. After each SSE `yield`, it checks `await request.is_disconnected()` and, on disconnect, emits a terminal `{"done": true, "cancelled": true}` frame and breaks. Breaking exits the `async with client.stream(...)` block, which closes the httpx connection to Ollama and terminates that generation.
+- `chat_batch(req)` → `chat_batch(req, request)`; the internal-streaming loop now checks `await request.is_disconnected()` after appending each token and breaks, closing the Ollama stream early.
+
+**Net effect:** Aborting a prompt frees the GPU within roughly one token-iteration, so the next prompt gets clean, uncontested measurements. Frontend abort logic is unchanged (`AbortError` still swallowed, loading state still cleared).
+
+**Files changed:** `backend/main.py` (`chat_batch` + `chat_stream`).

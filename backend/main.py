@@ -3,7 +3,7 @@ import time
 import json
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -94,7 +94,7 @@ async def stats():
 
 
 @app.post("/chat/batch")
-async def chat_batch(req: ChatRequest):
+async def chat_batch(req: ChatRequest, request: Request):
     """Return full response as one JSON, but stream internally to capture true TTFT."""
     url = f"{OLLAMA_BASE_URL}/api/chat"
     messages = [{"role": m.role, "content": m.content} for m in req.history]
@@ -117,6 +117,12 @@ async def chat_batch(req: ChatRequest):
                     if token and first_token_time is None:
                         first_token_time = time.perf_counter()
                     tokens.append(token)
+                    # If the browser aborted, stop consuming from Ollama. Exiting
+                    # the `async with client.stream(...)` block closes the
+                    # connection, so Ollama terminates this generation instead of
+                    # finishing it and competing with the next request's metrics.
+                    if await request.is_disconnected():
+                        break
     except httpx.ConnectError as exc:
         raise HTTPException(status_code=502, detail=f"Cannot reach Ollama at {OLLAMA_BASE_URL}: {exc}")
     except httpx.TimeoutException:
@@ -143,7 +149,7 @@ async def chat_batch(req: ChatRequest):
 
 
 @app.post("/chat/stream")
-async def chat_stream(req: ChatRequest):
+async def chat_stream(req: ChatRequest, request: Request):
     """Stream tokens from Ollama, prepending timing metadata as SSE."""
     url = f"{OLLAMA_BASE_URL}/api/chat"
     messages = [{"role": m.role, "content": m.content} for m in req.history]
@@ -190,6 +196,14 @@ async def chat_stream(req: ChatRequest):
                             "time_to_last_token_ms": round((now - t_start) * 1000, 1),
                         }
                         yield f"data: {json.dumps(event_data)}\n\n"
+
+                        # Browser aborted (e.g. a new prompt was submitted).
+                        # Breaking exits the `client.stream(...)` context, closing
+                        # the connection to Ollama so it stops generating and frees
+                        # the GPU for the next request instead of orphaning work.
+                        if await request.is_disconnected():
+                            yield f"data: {json.dumps({'done': True, 'cancelled': True})}\n\n"
+                            break
         except Exception as exc:
             yield f"data: {json.dumps({'error': str(exc), 'done': True})}\n\n"
 
