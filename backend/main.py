@@ -42,6 +42,22 @@ class ChatRequest(BaseModel):
     message: str
     history: list[HistoryMessage] = []
     model: str | None = None
+    prefix: str | None = None
+
+
+def _build_messages(req: ChatRequest) -> list[dict]:
+    """Build the Ollama /api/chat messages array from a request.
+
+    A non-empty per-panel prefix is prepended as a persistent {role: system}
+    instruction so it conditions every turn — not merged into the user text,
+    which would drop out of context on turns after the first.
+    """
+    messages: list[dict] = []
+    if req.prefix and req.prefix.strip():
+        messages.append({"role": "system", "content": req.prefix})
+    messages.extend({"role": m.role, "content": m.content} for m in req.history)
+    messages.append({"role": "user", "content": req.message})
+    return messages
 
 
 @app.get("/health")
@@ -97,8 +113,7 @@ async def stats():
 async def chat_batch(req: ChatRequest, request: Request):
     """Return full response as one JSON, but stream internally to capture true TTFT."""
     url = f"{OLLAMA_BASE_URL}/api/chat"
-    messages = [{"role": m.role, "content": m.content} for m in req.history]
-    messages.append({"role": "user", "content": req.message})
+    messages = _build_messages(req)
     payload = {"model": req.model or OLLAMA_MODEL, "messages": messages, "stream": True}
 
     t_start = time.perf_counter()
@@ -152,8 +167,7 @@ async def chat_batch(req: ChatRequest, request: Request):
 async def chat_stream(req: ChatRequest, request: Request):
     """Stream tokens from Ollama, prepending timing metadata as SSE."""
     url = f"{OLLAMA_BASE_URL}/api/chat"
-    messages = [{"role": m.role, "content": m.content} for m in req.history]
-    messages.append({"role": "user", "content": req.message})
+    messages = _build_messages(req)
     payload = {"model": req.model or OLLAMA_MODEL, "messages": messages, "stream": True}
 
     # Probe Ollama before committing to StreamingResponse so pre-stream

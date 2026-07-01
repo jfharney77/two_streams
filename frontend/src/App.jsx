@@ -337,12 +337,11 @@ export default function App() {
       for (let i = 0; i < panelCount; i++) {
         const isBatch = i < half
         const endpoint = isBatch ? 'batch' : 'stream'
-        const effectiveMsg = panelPrefixes[i] ? `${panelPrefixes[i]}\n\n${msg}` : msg
         fetches.push(
           fetch(`${API_BASE}/${endpoint}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message: effectiveMsg, history: panelHistories[i], model: selectedModel || undefined }),
+            body: JSON.stringify({ message: msg, prefix: panelPrefixes[i] || undefined, history: panelHistories[i], model: selectedModel || undefined }),
             signal: controller.signal,
           })
         )

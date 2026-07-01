@@ -173,3 +173,15 @@ and `IMPROVEMENTS.md`.
 **Net effect:** Aborting a prompt frees the GPU within roughly one token-iteration, so the next prompt gets clean, uncontested measurements. Frontend abort logic is unchanged (`AbortError` still swallowed, loading state still cleared).
 
 **Files changed:** `backend/main.py` (`chat_batch` + `chat_stream`).
+
+## Per-panel prefix as persistent system message (CRITIQUE_SPEC_4, 2026-07-01)
+
+**Problem:** The per-panel prefix was merged into the *current* user turn only (`effectiveMsg = \`${prefix}\n\n${msg}\``) while the bare `msg` was stored in panel history. On turn 2+, history replayed the unprefixed text, so Ollama's accumulated context no longer carried the instruction — the feature worked on turn 1 and silently drifted back to default behaviour afterwards, with the persistent prefix textarea implying otherwise.
+
+**Fix (Option B — system role):**
+- **Backend** (`backend/main.py`): Added `prefix: str | None = None` to `ChatRequest`. New `_build_messages(req)` helper builds the `/api/chat` messages array and, when a non-empty prefix is present, prepends `{"role": "system", "content": prefix}` as the first element. Both `chat_batch` and `chat_stream` now call it. No system message is injected when the prefix is empty/absent.
+- **Frontend** (`frontend/src/App.jsx`): Dropped the `effectiveMsg` construction. The request body now sends `message: msg` (bare) and `prefix: panelPrefixes[i] || undefined` as a separate field. Stored panel history remains the bare shared message, so chat bubbles are unchanged and the prefix stays a per-panel configuration rather than a user utterance.
+
+**Behavior:** A prefix like "Respond only in haiku form" now conditions every turn of that panel's conversation, because a system instruction is re-sent on each request independent of stored history. Changing/clearing the prefix takes effect on the next submit without corrupting prior history. Panels without a prefix are byte-for-byte identical to before.
+
+**Files changed:** `backend/main.py`, `frontend/src/App.jsx`.
