@@ -128,10 +128,17 @@ async def chat_batch(req: ChatRequest):
     if first_token_time is None:
         first_token_time = t_end
 
+    ttlt = round((t_end - t_start) * 1000, 1)
+    internal_ttft = round((first_token_time - t_start) * 1000, 1)
+
     return {
         "response": "".join(tokens),
-        "time_to_first_token_ms": round((first_token_time - t_start) * 1000, 1),
-        "time_to_last_token_ms": round((t_end - t_start) * 1000, 1),
+        # The client receives nothing until the full response arrives, so its
+        # true time-to-first-token equals the time-to-last-token.
+        "client_ttft_ms": ttlt,
+        # When Ollama internally generated its first token — informational only.
+        "internal_ttft_ms": internal_ttft,
+        "time_to_last_token_ms": ttlt,
     }
 
 

@@ -134,3 +134,14 @@ and `IMPROVEMENTS.md`.
 - Local-dev behavior is unchanged — `CORS_ORIGINS` unset defaults to `*`.
 
 **Files changed:** `backend/main.py`, `backend/.env.example`.
+
+## Honest batch TTFT display (2026-07-01)
+
+**Problem (CRITIQUE_SPEC.md):** The batch panel showed the server-internal first-token time as its TTFT. But the client receives nothing until the whole response arrives, so the user's true batch TTFT equals its TTLT. Rendering a low TTFT made batch look nearly as responsive as streaming, contradicting the demo's purpose.
+
+**Fix:**
+- `backend/main.py` `chat_batch` now returns `client_ttft_ms` (== TTLT, the real client-visible latency) and `internal_ttft_ms` (Ollama's internal first-token time, informational) alongside `time_to_last_token_ms`. The misleading `time_to_first_token_ms` field is gone.
+- `frontend/src/App.jsx`: batch handler maps `client_ttft_ms` → `timing.ttft` and `internal_ttft_ms` → `timing.internalTtft`.
+- `TimingBar` now takes `isBatch`/`internalTtft`; batch panels label the primary row **TTFT (client)** and add a muted secondary **TTFT (server)** row so the batching cost gap is visible. Stream panels are unchanged (single **TTFT** row).
+
+**Files changed:** `backend/main.py`, `frontend/src/App.jsx`.

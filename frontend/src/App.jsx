@@ -28,21 +28,31 @@ function ChatMessage({ role, text, truncated }) {
   )
 }
 
-function TimingBar({ ttft, ttlt, loading }) {
+function TimingBar({ ttft, ttlt, loading, isBatch, internalTtft }) {
   return (
-    <div className="flex items-center gap-3 px-2 py-1.5 text-[10px] text-gray-400 border-t border-gray-800 bg-gray-900/60">
-      <span>
-        TTFT:{' '}
-        <span className="font-mono text-emerald-400">
-          {ttft !== null ? `${ttft} ms` : loading ? '...' : '—'}
+    <div className="border-t border-gray-800 bg-gray-900/60">
+      <div className="flex items-center gap-3 px-2 py-1.5 text-[10px] text-gray-400">
+        <span>
+          {isBatch ? 'TTFT (client):' : 'TTFT:'}{' '}
+          <span className="font-mono text-emerald-400">
+            {ttft !== null ? `${ttft} ms` : loading ? '...' : '—'}
+          </span>
         </span>
-      </span>
-      <span>
-        TTLT:{' '}
-        <span className="font-mono text-amber-400">
-          {ttlt !== null ? `${ttlt} ms` : loading ? '...' : '—'}
+        <span>
+          TTLT:{' '}
+          <span className="font-mono text-amber-400">
+            {ttlt !== null ? `${ttlt} ms` : loading ? '...' : '—'}
+          </span>
         </span>
-      </span>
+      </div>
+      {isBatch && (
+        <div className="px-2 pb-1.5 text-[9px] text-gray-600">
+          TTFT (server):{' '}
+          <span className="font-mono text-gray-500">
+            {internalTtft != null ? `${internalTtft} ms` : loading ? '...' : '—'}
+          </span>
+        </div>
+      )}
     </div>
   )
 }
@@ -95,7 +105,13 @@ function ChatPanel({ title, messages, timing, loading, isBatch, prefix, prefixOp
           <ChatMessage key={i} role={m.role} text={m.text} truncated={m.truncated} />
         ))}
       </div>
-      <TimingBar ttft={timing.ttft} ttlt={timing.ttlt} loading={loading} />
+      <TimingBar
+        ttft={timing.ttft}
+        ttlt={timing.ttlt}
+        loading={loading}
+        isBatch={isBatch}
+        internalTtft={timing.internalTtft}
+      />
     </div>
   )
 }
@@ -300,8 +316,9 @@ export default function App() {
               updatePanel(i, (p) => ({
                 messages: [...p.messages, { role: 'assistant', text: data.response }],
                 timing: {
-                  ttft: data.time_to_first_token_ms,
+                  ttft: data.client_ttft_ms,
                   ttlt: data.time_to_last_token_ms,
+                  internalTtft: data.internal_ttft_ms,
                 },
                 loading: false,
               }))
