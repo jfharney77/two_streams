@@ -136,6 +136,12 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState('')
   const abortRef = useRef(null)
   const pollRef = useRef(null)
+  // Per-panel token accumulators (keyed by panel index). Streaming tokens land
+  // here synchronously; a single requestAnimationFrame batches the flush to
+  // React state so we render ~once per frame instead of once per token.
+  const streamAccRef = useRef({})
+  const rafPendingRef = useRef(false)
+  const rafIdRef = useRef(null)
 
   // Fetch available models on mount
   useEffect(() => {
@@ -222,6 +228,47 @@ export default function App() {
     })
   }, [])
 
+  // Flush all dirty stream accumulators to React state in a single setPanels
+  // call. Runs either from a rAF (steady-state streaming) or synchronously
+  // (to commit trailing tokens at stream end).
+  const flushAllDirty = useCallback(() => {
+    rafPendingRef.current = false
+    const acc = streamAccRef.current
+    const dirtyIdx = []
+    for (const key in acc) {
+      if (acc[key].dirty) {
+        acc[key].dirty = false
+        dirtyIdx.push(Number(key))
+      }
+    }
+    if (dirtyIdx.length === 0) return
+    setPanels((prev) => {
+      const next = [...prev]
+      for (const idx of dirtyIdx) {
+        const entry = acc[idx]
+        const panel = next[idx]
+        if (!entry || !panel) continue
+        const msgs = [...panel.messages]
+        if (msgs.length > 0 && msgs[msgs.length - 1].role === 'assistant') {
+          msgs[msgs.length - 1] = { role: 'assistant', text: entry.text }
+        }
+        next[idx] = {
+          ...panel,
+          messages: msgs,
+          timing: { ttft: entry.ttft, ttlt: entry.ttlt },
+        }
+      }
+      return next
+    })
+  }, [])
+
+  // Schedule a flush on the next animation frame; idempotent while one is pending.
+  const scheduleFlush = useCallback(() => {
+    if (rafPendingRef.current) return
+    rafPendingRef.current = true
+    rafIdRef.current = requestAnimationFrame(flushAllDirty)
+  }, [flushAllDirty])
+
   const handlePrefixChange = useCallback((idx, val) => {
     updatePanel(idx, () => ({ prefix: val }))
   }, [updatePanel])
@@ -239,6 +286,10 @@ export default function App() {
       setInput('')
 
       if (abortRef.current) abortRef.current.abort()
+      // Cancel any pending flush and drop stale accumulators from the prior run.
+      if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current)
+      rafPendingRef.current = false
+      streamAccRef.current = {}
       const controller = new AbortController()
       abortRef.current = controller
 
@@ -354,10 +405,12 @@ export default function App() {
 
             const reader = resp.body.getReader()
             const decoder = new TextDecoder()
-            let fullText = ''
-            let latestTiming = { ttft: null, ttlt: null }
 
-            // Add placeholder
+            // Accumulate tokens here (not in React state); the rAF flush reads this.
+            const acc = { text: '', ttft: null, ttlt: null, dirty: false }
+            streamAccRef.current[i] = acc
+
+            // Add placeholder assistant message that the flush will fill in.
             updatePanel(i, (p) => ({
               messages: [...p.messages, { role: 'assistant', text: '' }],
             }))
@@ -376,6 +429,8 @@ export default function App() {
                 const payload = JSON.parse(line.slice(6))
 
                 if (payload.error) {
+                  // Drop the accumulator so no pending flush overwrites the error.
+                  delete streamAccRef.current[i]
                   updatePanel(i, (p) => {
                     const msgs = [...p.messages]
                     msgs[msgs.length - 1] = { role: 'assistant', text: `Error: ${payload.error}` }
@@ -384,25 +439,22 @@ export default function App() {
                   break outer
                 }
 
-                fullText += payload.token
-                latestTiming = {
-                  ttft: payload.time_to_first_token_ms,
-                  ttlt: payload.time_to_last_token_ms,
-                }
-
-                updatePanel(i, (p) => {
-                  const msgs = [...p.messages]
-                  msgs[msgs.length - 1] = { role: 'assistant', text: fullText }
-                  return { messages: msgs, timing: { ...latestTiming } }
-                })
+                acc.text += payload.token
+                acc.ttft = payload.time_to_first_token_ms
+                acc.ttlt = payload.time_to_last_token_ms
+                acc.dirty = true
+                scheduleFlush()
               }
             }
+            // Commit any trailing tokens synchronously so the final text is exact.
+            flushAllDirty()
           } catch (err) {
             if (err.name !== 'AbortError')
               updatePanel(i, (p) => ({
                 messages: [...p.messages, { role: 'assistant', text: `Error: ${err.message}` }],
               }))
           } finally {
+            delete streamAccRef.current[i]
             updatePanel(i, () => ({ loading: false }))
           }
         })()
@@ -410,7 +462,7 @@ export default function App() {
 
       await Promise.all(promises)
     },
-    [input, panelCount, half, panels, updatePanel, selectedModel],
+    [input, panelCount, half, panels, updatePanel, scheduleFlush, flushAllDirty, selectedModel],
   )
 
   // Grid layout: batch panels on left, stream panels on right

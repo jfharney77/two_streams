@@ -145,3 +145,18 @@ and `IMPROVEMENTS.md`.
 - `TimingBar` now takes `isBatch`/`internalTtft`; batch panels label the primary row **TTFT (client)** and add a muted secondary **TTFT (server)** row so the batching cost gap is visible. Stream panels are unchanged (single **TTFT** row).
 
 **Files changed:** `backend/main.py`, `frontend/src/App.jsx`.
+
+## rAF-batched streaming renders (CRITIQUE_SPEC_2, 2026-07-01)
+
+**Problem:** The streaming handler called `updatePanel` (→ `setPanels` with a full-array functional updater) on *every* SSE token. With 8 panels streaming at 20–50 tok/s that is 160–400 `setPanels` enqueues/sec, each re-rendering the whole panels subtree — visible jank, a flickering VRAM badge, and a laggy input field exactly when the demo should look best.
+
+**Fix (`frontend/src/App.jsx`):** Decoupled token *accumulation* from React state *flush*.
+- Added `streamAccRef` (per-panel `{ text, ttft, ttlt, dirty }` accumulators), plus `rafPendingRef` / `rafIdRef` guards.
+- In the `reader.read()` loop, each token now mutates the panel's accumulator synchronously and calls `scheduleFlush()` instead of `updatePanel`.
+- `scheduleFlush()` registers a single `requestAnimationFrame(flushAllDirty)` and is idempotent while one is pending.
+- `flushAllDirty()` collects all dirty accumulators and commits them in **one** `setPanels` call — so all concurrently streaming panels share one render per frame (~60/s) rather than one per token.
+- Stream end flushes synchronously (`flushAllDirty()`) to commit trailing tokens with no frame delay; the `finally` block deletes the accumulator. On new submit / abort, the pending rAF is cancelled and accumulators are cleared. The in-stream error path deletes its accumulator before writing the error so no pending flush overwrites it.
+
+**Unchanged:** batch panels, abort handling, history snapshotting, VRAM polling, and prefix logic all behave exactly as before. On slow models the rAF simply carries at most one token per frame — no visible difference.
+
+**Files changed:** `frontend/src/App.jsx` (`handleSubmit` streaming branch + new refs/callbacks).
