@@ -22,10 +22,18 @@ validate-backend:
     - pip install -r requirements.txt -q
     - python -c "import main; print('Backend import OK')"
 
+test-backend:
+  stage: validate
+  image: python:3.12-slim
+  script:
+    - cd backend
+    - pip install -r requirements-dev.txt -q
+    - pytest -v
+
 deploy-backend:
   stage: deploy
   image: node:20
-  needs: [validate-backend]
+  needs: [validate-backend, test-backend]
   script:
     - npm install -g @railway/cli
     - railway status
