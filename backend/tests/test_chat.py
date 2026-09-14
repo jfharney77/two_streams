@@ -281,3 +281,48 @@ async def test_stats_reports_unreachable_ollama_without_failing(client, fake_oll
     assert resp.status_code == 200
     assert resp.json()["ollama_resident"]["available"] is False
     assert "error" in resp.json()["ollama_resident"]
+
+
+# ── /runs export ─────────────────────────────────────────────────────────────
+
+
+RUN = {
+    "prompt": "Why is the sky blue?",
+    "model": "qwen2.5:latest",
+    "panel_count": 2,
+    "mode": "sequential",
+    "started_at": "2026-09-13T12:00:00Z",
+    "panels": [
+        {"index": 0, "kind": "batch", "status": "completed", "ttft_ms": 900.0, "ttlt_ms": 900.0, "server_ttft_ms": 120.0},
+        {"index": 1, "kind": "stream", "status": "cancelled"},
+    ],
+}
+
+
+async def test_save_run_writes_json_artifact(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "RUNS_DIR", tmp_path / "runs")
+    resp = await client.post("/runs", json=RUN)
+    assert resp.status_code == 200
+    saved = resp.json()["saved"]
+    assert saved.endswith("-sequential-2p.json")
+
+    record = json.loads((tmp_path / "runs" / saved).read_text())
+    assert record["schema"] == "two_streams.run/1"
+    assert record["prompt"] == RUN["prompt"]
+    assert record["model"] == "qwen2.5:latest"
+    assert record["panel_count"] == 2
+    assert record["mode"] == "sequential"
+    assert record["panels"][0]["ttlt_ms"] == 900.0
+    assert record["panels"][1]["status"] == "cancelled"
+    assert "backend" in record
+
+    second = (await client.post("/runs", json=RUN)).json()["saved"]
+    assert second != saved
+    assert (await client.get("/runs")).json()["runs"][0] in {saved, second}
+
+
+async def test_save_run_rejects_unknown_mode(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "RUNS_DIR", tmp_path)
+    resp = await client.post("/runs", json={**RUN, "mode": "parallel-ish"})
+    assert resp.status_code == 422
+    assert list(tmp_path.iterdir()) == []

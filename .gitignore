@@ -8,3 +8,4 @@ __pycache__/
 frontend/node_modules/
 backend/.pytest_cache/
 .pytest_cache/
+runs/

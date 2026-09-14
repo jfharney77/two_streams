@@ -10,6 +10,7 @@ export default defineConfig({
       '/health': 'http://localhost:8001',
       '/stats': 'http://localhost:8001',
       '/models': 'http://localhost:8001',
+      '/runs': 'http://localhost:8001',
     },
   },
 })

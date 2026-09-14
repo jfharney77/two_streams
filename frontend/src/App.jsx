@@ -36,6 +36,7 @@ async function fetchModels() {
 }
 
 const STATS_POLL_MS = 500
+const STATS_IDLE_POLL_MS = 3000
 const MAX_SAMPLES = 600 // 5 minutes at 500 ms
 
 // One /stats response → one point on the telemetry charts (server clock).
@@ -301,6 +302,7 @@ function RunComparison({ runs }) {
             <th className="pr-5 font-medium">Batch full response (backend, mean)</th>
             <th className="pr-5 font-medium">Cold loads (Ollama)</th>
             <th className="pr-5 font-medium">Completed</th>
+            <th className="pr-5 font-medium">Saved to runs/</th>
           </tr>
         </thead>
         <tbody className="font-mono">
@@ -320,6 +322,7 @@ function RunComparison({ runs }) {
               <td className="pr-5">
                 {r.completed}/{r.panelCount}
               </td>
+              <td className="pr-5 font-sans text-gray-500">{r.saved || 'saving…'}</td>
             </tr>
           ))}
         </tbody>
@@ -414,6 +417,8 @@ export default function App() {
   const [samples, setSamples] = useState([])
   const [loadEvents, setLoadEvents] = useState([])
   const [peakGpuMb, setPeakGpuMb] = useState(0)
+  const samplesRef = useRef([])
+  const loadEventsRef = useRef([])
   const [pendingCount, setPendingCount] = useState(null)
   const [availableModels, setAvailableModels] = useState([])
   const [selectedModel, setSelectedModel] = useState('')
@@ -452,32 +457,28 @@ export default function App() {
       const sample = toSample(data)
       setStats(data)
       if (sample.gpuMem != null) setPeakGpuMb((prev) => Math.max(prev, sample.gpuMem))
-      setSamples((prev) => {
-        const last = prev[prev.length - 1]
-        if (last && last.t === sample.t && last.residentMb === sample.residentMb) return prev
-        // A model present now but not in the previous sample was just loaded.
-        if (last?.models && sample.models) {
-          const added = sample.models.filter((m) => !last.models.includes(m))
-          if (added.length) setLoadEvents((ev) => [...ev, ...added.map((model) => ({ t: sample.t, model }))])
+      // Refs hold the series so a finished run can export it synchronously.
+      const prev = samplesRef.current
+      const last = prev[prev.length - 1]
+      if (last && last.t === sample.t && last.residentMb === sample.residentMb) return
+      // A model present now but not in the previous sample was just loaded.
+      if (last?.models && sample.models) {
+        const added = sample.models.filter((m) => !last.models.includes(m))
+        if (added.length) {
+          loadEventsRef.current = [...loadEventsRef.current, ...added.map((model) => ({ t: sample.t, model }))]
+          setLoadEvents(loadEventsRef.current)
         }
-        return [...prev, sample].slice(-MAX_SAMPLES)
-      })
+      }
+      samplesRef.current = [...prev, sample].slice(-MAX_SAMPLES)
+      setSamples(samplesRef.current)
     } catch {}
   }, [])
 
-  // One reading on load so the labels have values before the first run.
+  // Poll fast while requests are active and slowly when idle, so the readouts
+  // are live before the first run and the settled value is captured after it.
   useEffect(() => {
     pollStats()
-  }, [pollStats])
-
-  // Poll while requests are active, then once more to capture the settled value.
-  useEffect(() => {
-    if (!anyLoading) {
-      pollStats()
-      return
-    }
-    pollStats()
-    pollRef.current = setInterval(pollStats, STATS_POLL_MS)
+    pollRef.current = setInterval(pollStats, anyLoading ? STATS_POLL_MS : STATS_IDLE_POLL_MS)
     return () => clearInterval(pollRef.current)
   }, [anyLoading, pollStats])
 
@@ -596,7 +597,10 @@ export default function App() {
       const controller = new AbortController()
       abortRef.current = controller
 
-      setSamples((prev) => prev.slice(-1))
+      // Keep the last reading as the pre-run baseline for load-event detection.
+      samplesRef.current = samplesRef.current.slice(-1)
+      loadEventsRef.current = []
+      setSamples(samplesRef.current)
       setLoadEvents([])
 
       const userMsg = { role: 'user', text: msg }
@@ -641,6 +645,7 @@ export default function App() {
 
       const runMode = mode
       const runModel = selectedModel
+      const startedAt = new Date().toISOString()
 
       // Run one panel to completion; resolves with its result, never rejects.
       const runPanel = async (i) => {
@@ -800,10 +805,42 @@ export default function App() {
 
       // A newer run has replaced this one; don't report stale numbers.
       if (abortRef.current !== controller) return
-      setLastRuns((prev) => ({
-        ...prev,
-        [runMode]: summarizeRun({ mode: runMode, panelCount, model: runModel, prompt: msg, panels: results }),
-      }))
+      const run = summarizeRun({ mode: runMode, panelCount, model: runModel, prompt: msg, panels: results })
+      setLastRuns((prev) => ({ ...prev, [runMode]: run }))
+
+      // Save the run as a JSON artifact on the backend (runs/…json).
+      const telemetry = samplesRef.current
+      const events = loadEventsRef.current
+      try {
+        const resp = await fetch('/runs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: msg,
+            model: runModel || null,
+            panel_count: panelCount,
+            mode: runMode,
+            started_at: startedAt,
+            panels: results.map((r) => ({
+              index: r.index,
+              kind: r.kind,
+              status: r.status,
+              ttft_ms: r.ttft ?? null,
+              ttlt_ms: r.ttlt ?? null,
+              server_ttft_ms: r.internalTtft ?? r.summary?.server_ttft_ms ?? null,
+              error: r.error ?? null,
+              summary: r.summary ?? null,
+            })),
+            telemetry,
+            load_events: events,
+            client: { user_agent: navigator.userAgent },
+          }),
+        })
+        const saved = resp.ok ? (await resp.json()).saved : `not saved (HTTP ${resp.status})`
+        setLastRuns((prev) => (prev[runMode] === run ? { ...prev, [runMode]: { ...run, saved } } : prev))
+      } catch (err) {
+        setLastRuns((prev) => (prev[runMode] === run ? { ...prev, [runMode]: { ...run, saved: `not saved (${err.message})` } } : prev))
+      }
     },
     [input, panelCount, half, panels, updatePanel, scheduleFlush, flushAllDirty, selectedModel, mode, abortRun],
   )

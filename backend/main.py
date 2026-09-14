@@ -4,19 +4,24 @@ import os
 import shutil
 import time
 import json
+import re
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import aclosing, asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import httpx
 
 load_dotenv()
 
-logger = logging.getLogger("two_streams")
+# Child of uvicorn.error so messages show up in the uvicorn log.
+logger = logging.getLogger("uvicorn.error.two_streams")
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:latest")
@@ -29,6 +34,8 @@ COLD_LOAD_THRESHOLD_MS = 500.0
 _transport: httpx.AsyncBaseTransport | None = None
 # Generations this backend currently has open against Ollama.
 _inflight = 0
+# Every finished run is saved here as one JSON file.
+RUNS_DIR = Path(os.getenv("RUNS_DIR", Path(__file__).resolve().parent.parent / "runs"))
 # How often the batch endpoint checks whether the browser has gone away.
 DISCONNECT_POLL_S = 0.1
 
@@ -497,3 +504,62 @@ async def chat_stream(req: ChatRequest):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+class PanelResult(BaseModel):
+    index: int
+    kind: Literal["batch", "stream"]
+    status: Literal["completed", "cancelled", "error"]
+    ttft_ms: float | None = None
+    ttlt_ms: float | None = None
+    server_ttft_ms: float | None = None
+    error: str | None = None
+    summary: dict[str, Any] | None = None
+
+
+class RunRecord(BaseModel):
+    prompt: str
+    model: str | None = None
+    panel_count: int = Field(ge=1)
+    mode: Literal["concurrent", "sequential"]
+    started_at: str | None = None
+    panels: list[PanelResult]
+    telemetry: list[dict[str, Any]] = []
+    load_events: list[dict[str, Any]] = []
+    client: dict[str, Any] = {}
+
+
+@app.post("/runs")
+async def save_run(run: RunRecord):
+    """Write one run (prompt, model, N, mode, per-panel timings) to RUNS_DIR."""
+    now = datetime.now(timezone.utc)
+    gpu = gpu_sampler.latest or {}
+    record = {
+        "schema": "two_streams.run/1",
+        "saved_at": now.isoformat(),
+        **run.model_dump(),
+        "model": run.model or OLLAMA_MODEL,
+        "backend": {
+            "ollama_base_url": OLLAMA_BASE_URL,
+            "gpu_name": gpu.get("name"),
+            "gpu_memory_total_mb": gpu.get("memory_total_mb"),
+        },
+    }
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    stem = f"{now:%Y%m%d-%H%M%S}-{run.mode}-{run.panel_count}p"
+    path = RUNS_DIR / f"{stem}.json"
+    n = 1
+    while path.exists():
+        n += 1
+        path = RUNS_DIR / f"{stem}-{n}.json"
+    path.write_text(json.dumps(record, indent=2))
+    return {"saved": path.name, "path": str(path)}
+
+
+@app.get("/runs")
+async def list_runs():
+    """Names of saved runs, newest first."""
+    if not RUNS_DIR.is_dir():
+        return {"runs": []}
+    names = sorted((p.name for p in RUNS_DIR.glob("*.json") if re.fullmatch(r"[\w.-]+", p.name)), reverse=True)
+    return {"runs": names}
