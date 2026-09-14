@@ -1,9 +1,10 @@
 import os
 import time
 import json
+from collections.abc import AsyncIterator
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -13,6 +14,19 @@ load_dotenv()
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:latest")
+OLLAMA_TIMEOUT_S = float(os.getenv("OLLAMA_TIMEOUT_S", "120"))
+# Ollama reports load_duration on every request; above this it had to load the
+# model into memory, which dwarfs every other timing in the run.
+COLD_LOAD_THRESHOLD_MS = 500.0
+
+# Tests swap in an httpx.MockTransport here to play the part of Ollama.
+_transport: httpx.AsyncBaseTransport | None = None
+# Generations this backend currently has open against Ollama.
+_inflight = 0
+
+
+def _ollama_client(timeout: float) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout, transport=_transport)
 
 _cors_env = os.getenv("CORS_ORIGINS", "*")
 if _cors_env == "*":
@@ -70,7 +84,7 @@ async def models():
     """Return available Ollama models from /api/tags."""
     url = f"{OLLAMA_BASE_URL}/api/tags"
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with _ollama_client(5.0) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             data = resp.json()
@@ -85,7 +99,7 @@ async def stats():
     """Query Ollama /api/ps for current VRAM usage."""
     url = f"{OLLAMA_BASE_URL}/api/ps"
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with _ollama_client(5.0) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             data = resp.json()
@@ -109,116 +123,183 @@ async def stats():
         return {"error": str(e), "vram_bytes": 0, "vram_mb": 0}
 
 
-@app.post("/chat/batch")
-async def chat_batch(req: ChatRequest, request: Request):
-    """Return full response as one JSON, but stream internally to capture true TTFT."""
-    url = f"{OLLAMA_BASE_URL}/api/chat"
-    messages = _build_messages(req)
-    payload = {"model": req.model or OLLAMA_MODEL, "messages": messages, "stream": True}
+class OllamaError(Exception):
+    """An upstream failure, already phrased for display in a panel."""
 
-    t_start = time.perf_counter()
-    first_token_time = None
-    tokens: list[str] = []
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
 
-    try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            async with client.stream("POST", url, json=payload) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line:
-                        continue
-                    chunk = json.loads(line)
-                    token = chunk.get("message", {}).get("content", "")
-                    if token and first_token_time is None:
-                        first_token_time = time.perf_counter()
-                    tokens.append(token)
-                    # If the browser aborted, stop consuming from Ollama. Exiting
-                    # the `async with client.stream(...)` block closes the
-                    # connection, so Ollama terminates this generation instead of
-                    # finishing it and competing with the next request's metrics.
-                    if await request.is_disconnected():
-                        break
-    except httpx.ConnectError as exc:
-        raise HTTPException(status_code=502, detail=f"Cannot reach Ollama at {OLLAMA_BASE_URL}: {exc}")
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=504, detail=f"Ollama at {OLLAMA_BASE_URL} timed out after 120 s")
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=f"Ollama returned {exc.response.status_code}: {exc.response.text[:200]}")
 
-    t_end = time.perf_counter()
-    if first_token_time is None:
-        first_token_time = t_end
+def _ms(t0: float, t1: float) -> float:
+    return round((t1 - t0) * 1000, 1)
 
-    ttlt = round((t_end - t_start) * 1000, 1)
-    internal_ttft = round((first_token_time - t_start) * 1000, 1)
+
+def _ollama_metrics(chunk: dict) -> dict:
+    """Ollama's own timings from the final `done` chunk (reported in nanoseconds)."""
+
+    def ns_to_ms(key: str):
+        value = chunk.get(key)
+        return round(value / 1_000_000, 1) if isinstance(value, (int, float)) else None
 
     return {
+        "load_ms": ns_to_ms("load_duration"),
+        "prompt_eval_ms": ns_to_ms("prompt_eval_duration"),
+        "prompt_eval_count": chunk.get("prompt_eval_count"),
+        "eval_ms": ns_to_ms("eval_duration"),
+        "eval_count": chunk.get("eval_count"),
+        "total_ms": ns_to_ms("total_duration"),
+    }
+
+
+def _upstream_error(status: int, body: str) -> OllamaError:
+    try:
+        detail = json.loads(body).get("error") or body
+    except (ValueError, AttributeError):
+        detail = body
+    return OllamaError(f"Ollama returned {status}: {str(detail)[:200]}")
+
+
+async def _ollama_chat(payload: dict, t_received: float) -> AsyncIterator[dict]:
+    """Stream one generation from Ollama /api/chat as timed events.
+
+    All timings are measured here, on the backend, relative to `t_received`
+    (the moment the endpoint received the browser's request), so browser
+    render and event-loop delays never leak into the numbers:
+
+    - time_to_first_token_ms: first non-empty token arrived from Ollama
+    - time_to_last_token_ms:  this chunk arrived (the `done` chunk = last token)
+
+    The final event carries a `summary` with both server timings, how many
+    generations this backend had open against Ollama when the request
+    started, and Ollama's own load/prompt/eval durations.
+
+    Every failure is raised as OllamaError; callers decide how to frame it.
+    """
+    global _inflight
+    _inflight += 1
+    inflight_at_start = _inflight
+    first_token_time = None
+    try:
+        async with _ollama_client(OLLAMA_TIMEOUT_S) as client:
+            async with client.stream("POST", f"{OLLAMA_BASE_URL}/api/chat", json=payload) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode(errors="replace")
+                    raise _upstream_error(resp.status_code, body)
+                async for line in resp.aiter_lines():
+                    if not line.strip():
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except ValueError:
+                        raise OllamaError(f"Malformed JSON from Ollama mid-stream: {line[:120]!r}")
+                    if not isinstance(chunk, dict):
+                        raise OllamaError(f"Unexpected chunk from Ollama: {line[:120]!r}")
+                    if chunk.get("error"):
+                        raise OllamaError(f"Ollama error: {chunk['error']}")
+
+                    now = time.perf_counter()
+                    token = (chunk.get("message") or {}).get("content") or ""
+                    if token and first_token_time is None:
+                        first_token_time = now
+                    done = bool(chunk.get("done"))
+                    event = {
+                        "token": token,
+                        "done": done,
+                        "time_to_first_token_ms": (
+                            _ms(t_received, first_token_time) if first_token_time is not None else None
+                        ),
+                        "time_to_last_token_ms": _ms(t_received, now),
+                    }
+                    if done:
+                        metrics = _ollama_metrics(chunk)
+                        event["summary"] = {
+                            "server_ttft_ms": event["time_to_first_token_ms"],
+                            "server_ttlt_ms": event["time_to_last_token_ms"],
+                            "inflight_at_start": inflight_at_start,
+                            "ollama": metrics,
+                            "cold_load": (metrics["load_ms"] or 0) >= COLD_LOAD_THRESHOLD_MS,
+                        }
+                    yield event
+                    if done:
+                        return
+                raise OllamaError("Ollama stream ended before the final done chunk (truncated response)")
+    except httpx.ConnectError as exc:
+        raise OllamaError(f"Cannot reach Ollama at {OLLAMA_BASE_URL}: {exc}")
+    except httpx.TimeoutException:
+        raise OllamaError(f"Ollama at {OLLAMA_BASE_URL} timed out after {OLLAMA_TIMEOUT_S:g} s", status_code=504)
+    except httpx.HTTPError as exc:
+        raise OllamaError(f"Connection to Ollama failed mid-response: {exc!r}")
+    finally:
+        _inflight -= 1
+
+
+def _sse(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+@app.post("/chat/batch")
+async def chat_batch(req: ChatRequest):
+    """Return the full response as one JSON body.
+
+    Ollama is still streamed internally so the server-side first-token time can
+    be reported, but the client sees nothing until the last token, so the only
+    client-visible timing is time_to_last_token_ms.
+    """
+    t_received = time.perf_counter()
+    received_at_ms = round(time.time() * 1000)
+    payload = {"model": req.model or OLLAMA_MODEL, "messages": _build_messages(req), "stream": True}
+
+    tokens: list[str] = []
+    last: dict | None = None
+    try:
+        async for event in _ollama_chat(payload, t_received):
+            tokens.append(event["token"])
+            last = event
+    except OllamaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    summary = {**last["summary"], "received_at_ms": received_at_ms}
+    return {
         "response": "".join(tokens),
-        # The client receives nothing until the full response arrives, so its
-        # true time-to-first-token equals the time-to-last-token.
-        "client_ttft_ms": ttlt,
-        # When Ollama internally generated its first token — informational only.
-        "internal_ttft_ms": internal_ttft,
-        "time_to_last_token_ms": ttlt,
+        "time_to_last_token_ms": summary["server_ttlt_ms"],
+        # Kept for older clients: the client's first visible token IS the last one.
+        "client_ttft_ms": summary["server_ttlt_ms"],
+        # When Ollama produced its first token; the client never sees this moment.
+        "internal_ttft_ms": summary["server_ttft_ms"],
+        "summary": summary,
     }
 
 
 @app.post("/chat/stream")
-async def chat_stream(req: ChatRequest, request: Request):
-    """Stream tokens from Ollama, prepending timing metadata as SSE."""
-    url = f"{OLLAMA_BASE_URL}/api/chat"
-    messages = _build_messages(req)
-    payload = {"model": req.model or OLLAMA_MODEL, "messages": messages, "stream": True}
+async def chat_stream(req: ChatRequest):
+    """Re-emit Ollama's token stream as SSE frames.
 
-    # Probe Ollama before committing to StreamingResponse so pre-stream
-    # errors can return a real HTTP error status instead of a silent 200.
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as probe:
-            r = await probe.get(f"{OLLAMA_BASE_URL}/api/tags")
-            r.raise_for_status()
-    except httpx.ConnectError as exc:
-        raise HTTPException(status_code=502, detail=f"Cannot reach Ollama at {OLLAMA_BASE_URL}: {exc}")
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=504, detail=f"Ollama at {OLLAMA_BASE_URL} timed out")
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=f"Ollama returned {exc.response.status_code}")
+    Every frame is `data: {json}` with `token`, `done`, and rolling server-side
+    TTFT/TTLT. The final frame adds `summary`. Any failure — Ollama unreachable,
+    unknown model, malformed or truncated stream — ends the stream with a single
+    `{"error": ..., "done": true}` frame, so the client never hangs.
+
+    There is deliberately no pre-flight probe: it would add an extra Ollama
+    round-trip to stream panels only, skewing the comparison with batch.
+    """
+    t_received = time.perf_counter()
+    received_at_ms = round(time.time() * 1000)
+    payload = {"model": req.model or OLLAMA_MODEL, "messages": _build_messages(req), "stream": True}
 
     async def generate():
-        t_start = time.perf_counter()
-        first_token_time = None
-
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                async with client.stream("POST", url, json=payload) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if not line:
-                            continue
-                        chunk = json.loads(line)
-                        token = chunk.get("message", {}).get("content", "")
+            async for event in _ollama_chat(payload, t_received):
+                if event["done"]:
+                    event["summary"]["received_at_ms"] = received_at_ms
+                yield _sse(event)
+        except OllamaError as exc:
+            yield _sse({"error": str(exc), "done": True})
+        except Exception as exc:  # never leave the client waiting on a dead stream
+            yield _sse({"error": f"Backend error: {exc!r}", "done": True})
 
-                        now = time.perf_counter()
-                        if first_token_time is None:
-                            first_token_time = now
-
-                        event_data = {
-                            "token": token,
-                            "done": chunk.get("done", False),
-                            "time_to_first_token_ms": round(
-                                (first_token_time - t_start) * 1000, 1
-                            ),
-                            "time_to_last_token_ms": round((now - t_start) * 1000, 1),
-                        }
-                        yield f"data: {json.dumps(event_data)}\n\n"
-
-                        # Browser aborted (e.g. a new prompt was submitted).
-                        # Breaking exits the `client.stream(...)` context, closing
-                        # the connection to Ollama so it stops generating and frees
-                        # the GPU for the next request instead of orphaning work.
-                        if await request.is_disconnected():
-                            yield f"data: {json.dumps({'done': True, 'cancelled': True})}\n\n"
-                            break
-        except Exception as exc:
-            yield f"data: {json.dumps({'error': str(exc), 'done': True})}\n\n"
-
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
