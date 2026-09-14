@@ -1,10 +1,11 @@
 import asyncio
 import logging
 import os
+import shutil
 import time
 import json
 from collections.abc import AsyncIterator, Awaitable
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -43,7 +44,13 @@ else:
     _cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()]
     _cors_credentials = True
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    await gpu_sampler.stop()
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -101,33 +108,160 @@ async def models():
         raise HTTPException(status_code=502, detail=f"Cannot reach Ollama: {e}")
 
 
-@app.get("/stats")
-async def stats():
-    """Query Ollama /api/ps for current VRAM usage."""
+MB = 1024 * 1024
+RESIDENT_SOURCE = "Ollama /api/ps: size_vram summed over loaded models"
+GPU_SOURCE = "nvidia-smi: whole GPU, every process"
+NVIDIA_SMI_QUERY = "index,name,memory.used,memory.total,utilization.gpu"
+NVIDIA_SMI_INTERVAL_MS = 500
+# Stop the nvidia-smi loop when nobody has asked for stats for this long.
+GPU_SAMPLER_IDLE_S = 30.0
+
+
+def _parse_nvidia_smi_line(line: str) -> dict | None:
+    """Parse one `--format=csv,noheader,nounits` line for NVIDIA_SMI_QUERY."""
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) != 5:
+        return None
+    index, name, used, total, util = parts
+
+    def num(value: str):
+        try:
+            return float(value)
+        except ValueError:  # "[N/A]" on some drivers
+            return None
+
+    return {
+        "index": int(index) if index.isdigit() else None,
+        "name": name,
+        "memory_used_mb": num(used),
+        "memory_total_mb": num(total),
+        "utilization_pct": num(util),
+    }
+
+
+class GpuSampler:
+    """Keeps one `nvidia-smi -lms` process running while stats are being polled.
+
+    A one-shot nvidia-smi call takes ~1 s under WSL, far slower than the UI's
+    poll interval, so a single looping process is started on first use and each
+    line it prints is stamped with the backend's wall clock (the same clock as
+    /stats and the chat timing summaries). It exits after GPU_SAMPLER_IDLE_S
+    without a /stats request.
+    """
+
+    def __init__(self):
+        self.latest: dict | None = None
+        self.error: str | None = None
+        self.last_requested = 0.0
+        self._task: asyncio.Task | None = None
+
+    def snapshot(self) -> dict:
+        self.last_requested = time.monotonic()
+        if self._task is None or self._task.done():
+            self._task = asyncio.ensure_future(self._run())
+        if self.latest is None:
+            return {"available": False, "source": GPU_SOURCE, "error": self.error or "waiting for first nvidia-smi sample"}
+        return {"available": True, "source": GPU_SOURCE, **self.latest}
+
+    async def stop(self):
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def _run(self):
+        exe = shutil.which("nvidia-smi")
+        if exe is None:
+            self.error = "nvidia-smi not found on the backend host"
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                exe,
+                f"--query-gpu={NVIDIA_SMI_QUERY}",
+                "--format=csv,noheader,nounits",
+                f"-lms={NVIDIA_SMI_INTERVAL_MS}",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            self.error = f"could not start nvidia-smi: {exc}"
+            return
+        try:
+            while time.monotonic() - self.last_requested < GPU_SAMPLER_IDLE_S:
+                try:
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=5.0)
+                except TimeoutError:
+                    self.error = "nvidia-smi stopped reporting"
+                    self.latest = None
+                    break
+                if not raw:
+                    self.error = f"nvidia-smi exited with code {await proc.wait()}"
+                    self.latest = None
+                    break
+                sample = _parse_nvidia_smi_line(raw.decode(errors="replace"))
+                # With several GPUs, report the first; the demo targets one.
+                if sample and sample["index"] in (0, None):
+                    self.latest = {**sample, "sampled_at_ms": round(time.time() * 1000)}
+                    self.error = None
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    proc.kill()
+            self.latest = None
+
+
+gpu_sampler = GpuSampler()
+
+
+async def _ollama_resident() -> dict:
     url = f"{OLLAMA_BASE_URL}/api/ps"
     try:
         async with _ollama_client(5.0) as client:
             resp = await client.get(url)
             resp.raise_for_status()
-            data = resp.json()
-            models = data.get("models", [])
-            total_vram = sum(m.get("size_vram", 0) for m in models)
-            total_size = sum(m.get("size", 0) for m in models)
-            return {
-                "vram_bytes": total_vram,
-                "vram_mb": round(total_vram / (1024 * 1024), 1),
-                "total_size_mb": round(total_size / (1024 * 1024), 1),
-                "models": [
-                    {
-                        "name": m.get("name"),
-                        "vram_mb": round(m.get("size_vram", 0) / (1024 * 1024), 1),
-                        "context_length": m.get("context_length", 0),
-                    }
-                    for m in models
-                ],
-            }
+            models = resp.json().get("models", [])
     except Exception as e:
-        return {"error": str(e), "vram_bytes": 0, "vram_mb": 0}
+        return {"available": False, "source": RESIDENT_SOURCE, "error": str(e)}
+    total_vram = sum(m.get("size_vram", 0) for m in models)
+    return {
+        "available": True,
+        "source": RESIDENT_SOURCE,
+        "sampled_at_ms": round(time.time() * 1000),
+        "vram_mb": round(total_vram / MB, 1),
+        "total_size_mb": round(sum(m.get("size", 0) for m in models) / MB, 1),
+        "models": [
+            {
+                "name": m.get("name"),
+                "vram_mb": round(m.get("size_vram", 0) / MB, 1),
+                "size_mb": round(m.get("size", 0) / MB, 1),
+                "context_length": m.get("context_length", 0),
+                "expires_at": m.get("expires_at"),
+            }
+            for m in models
+        ],
+    }
+
+
+@app.get("/stats")
+async def stats():
+    """Two memory readings, each labelled with what it measures.
+
+    - ollama_resident: memory held by models Ollama has loaded. It changes when
+      a model loads or unloads, not while tokens are generated, and says nothing
+      about this app's requests in particular.
+    - gpu: nvidia-smi's total memory used and utilization for the whole GPU
+      (every process), which does move during a run.
+    """
+    return {
+        "sampled_at_ms": round(time.time() * 1000),
+        "ollama_resident": await _ollama_resident(),
+        "gpu": gpu_sampler.snapshot(),
+    }
 
 
 class OllamaError(Exception):

@@ -231,3 +231,53 @@ def test_ollama_metrics_tolerates_missing_fields():
 def test_upstream_error_uses_ollama_error_field_or_raw_body():
     assert str(main._upstream_error(404, '{"error": "missing"}')) == "Ollama returned 404: missing"
     assert str(main._upstream_error(500, "<html>boom")) == "Ollama returned 500: <html>boom"
+
+
+# ── /stats ───────────────────────────────────────────────────────────────────
+
+
+def test_parse_nvidia_smi_line():
+    assert main._parse_nvidia_smi_line("0, NVIDIA GeForce RTX 4060 Laptop GPU, 6051, 8188, 77\n") == {
+        "index": 0,
+        "name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+        "memory_used_mb": 6051.0,
+        "memory_total_mb": 8188.0,
+        "utilization_pct": 77.0,
+    }
+    assert main._parse_nvidia_smi_line("0, GPU, 100, 200, [N/A]")["utilization_pct"] is None
+    assert main._parse_nvidia_smi_line("garbage") is None
+
+
+async def test_stats_labels_resident_memory_and_gpu_separately(client, monkeypatch):
+    def ps_handler(request):
+        assert request.url.path == "/api/ps"
+        return httpx.Response(
+            200,
+            json={"models": [{"name": "qwen", "size": 2 * 1024**3, "size_vram": 1024**3, "context_length": 4096}]},
+        )
+
+    monkeypatch.setattr(main, "_transport", httpx.MockTransport(ps_handler))
+    monkeypatch.setattr(
+        main.gpu_sampler,
+        "snapshot",
+        lambda: {"available": True, "source": main.GPU_SOURCE, "memory_used_mb": 100.0, "sampled_at_ms": 1},
+    )
+    data = (await client.get("/stats")).json()
+
+    resident = data["ollama_resident"]
+    assert resident["available"] is True
+    assert "api/ps" in resident["source"]
+    assert resident["vram_mb"] == 1024.0
+    assert resident["models"][0]["name"] == "qwen"
+    assert data["gpu"]["source"].startswith("nvidia-smi")
+    assert isinstance(data["sampled_at_ms"], int)
+
+
+async def test_stats_reports_unreachable_ollama_without_failing(client, fake_ollama, monkeypatch):
+    fake_ollama.connect_error = True
+    monkeypatch.setattr(main.gpu_sampler, "snapshot", lambda: {"available": False, "error": "no gpu"})
+    resp = await client.get("/stats")
+
+    assert resp.status_code == 200
+    assert resp.json()["ollama_resident"]["available"] is False
+    assert "error" in resp.json()["ollama_resident"]

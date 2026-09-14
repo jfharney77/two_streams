@@ -21,6 +21,7 @@ function summarizeRun(run) {
     ...run,
     completed: done.length,
     maxInflight: Math.max(0, ...done.map((p) => p.summary?.inflight_at_start ?? 0)),
+    coldLoads: done.filter((p) => p.summary?.cold_load).length,
     batchResponse: mean(batch.map((p) => p.ttlt)),
     batchServerTtft: mean(batch.map((p) => p.internalTtft)),
     streamTtft: mean(stream.map((p) => p.ttft)),
@@ -32,6 +33,152 @@ async function fetchModels() {
   const resp = await fetch('/models')
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
   return resp.json()
+}
+
+const STATS_POLL_MS = 500
+const MAX_SAMPLES = 600 // 5 minutes at 500 ms
+
+// One /stats response → one point on the telemetry charts (server clock).
+function toSample(data) {
+  const gpu = data.gpu?.available ? data.gpu : null
+  const resident = data.ollama_resident?.available ? data.ollama_resident : null
+  return {
+    t: gpu?.sampled_at_ms ?? data.sampled_at_ms,
+    gpuUtil: gpu?.utilization_pct ?? null,
+    gpuMem: gpu?.memory_used_mb ?? null,
+    residentMb: resident?.vram_mb ?? null,
+    models: resident ? resident.models.map((m) => m.name) : null,
+  }
+}
+
+function Sparkline({ title, source, samples, field, unit, max, events }) {
+  const W = 260
+  const H = 44
+  const pts = samples.filter((s) => s[field] != null)
+  const latest = pts.length ? pts[pts.length - 1][field] : null
+  const [hover, setHover] = useState(null)
+  if (pts.length < 2) {
+    return (
+      <div className="min-w-[200px]">
+        <div className="text-[10px] text-gray-400">{title}</div>
+        <div className="text-[9px] text-gray-600">{source}</div>
+        <div className="h-[44px] flex items-center text-[10px] text-gray-600">Collecting samples…</div>
+      </div>
+    )
+  }
+  const t0 = pts[0].t
+  const span = Math.max(1, pts[pts.length - 1].t - t0)
+  const top = max ?? (Math.max(...pts.map((p) => p[field])) * 1.1 || 1)
+  const x = (t) => ((t - t0) / span) * W
+  const y = (v) => H - 2 - (v / top) * (H - 4)
+  const path = pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p[field]).toFixed(1)}`).join(' ')
+  const onMove = (e) => {
+    const rect = e.currentTarget.getBoundingClientRect()
+    const t = t0 + ((e.clientX - rect.left) / rect.width) * span
+    let best = pts[0]
+    for (const p of pts) if (Math.abs(p.t - t) < Math.abs(best.t - t)) best = p
+    setHover(best)
+  }
+  return (
+    <div className="min-w-[200px]">
+      <div className="flex items-baseline gap-2 text-[10px] text-gray-400">
+        <span>{title}</span>
+        <span className="font-mono text-gray-200">
+          {hover
+            ? `${hover[field].toLocaleString()} ${unit} at +${((hover.t - t0) / 1000).toFixed(1)} s`
+            : `${latest.toLocaleString()} ${unit}`}
+        </span>
+      </div>
+      <div className="text-[9px] text-gray-600">{source}</div>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        preserveAspectRatio="none"
+        className="w-[260px] max-w-full h-[44px] block"
+        onMouseMove={onMove}
+        onMouseLeave={() => setHover(null)}
+        role="img"
+        aria-label={`${title}, latest ${latest} ${unit}`}
+      >
+        <line x1="0" x2={W} y1={H - 2} y2={H - 2} stroke="#374151" strokeWidth="1" />
+        {events
+          .filter((ev) => ev.t >= t0)
+          .map((ev) => (
+            <line key={`${ev.t}-${ev.model}`} x1={x(ev.t)} x2={x(ev.t)} y1="0" y2={H} stroke="#f59e0b" strokeWidth="1.5" strokeDasharray="3 2" />
+          ))}
+        <path d={path} fill="none" stroke="#22d3ee" strokeWidth="2" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+        {hover && <line x1={x(hover.t)} x2={x(hover.t)} y1="0" y2={H} stroke="#9ca3af" strokeWidth="1" />}
+      </svg>
+    </div>
+  )
+}
+
+function Telemetry({ stats, samples, loadEvents, peakGpuMb, onResetPeak }) {
+  const gpu = stats?.gpu
+  const resident = stats?.ollama_resident
+  const mb = (v) => (v != null ? `${Math.round(v).toLocaleString()} MB` : '—')
+  return (
+    <div className="flex flex-wrap items-start gap-x-8 gap-y-2 px-6 py-2 bg-gray-900/40 border-b border-gray-800 shrink-0 text-[10px] text-gray-400">
+      <div>
+        <div>
+          Ollama resident model memory:{' '}
+          <span className="font-mono text-cyan-400">{resident?.available ? mb(resident.vram_mb) : '—'}</span>
+        </div>
+        <div className="text-[9px] text-gray-600 max-w-[230px]">
+          {resident?.available
+            ? `Loaded models, not inference activity: ${resident.models.map((m) => m.name).join(', ') || 'none loaded'}. Source: Ollama /api/ps.`
+            : `Unavailable (${resident?.error || 'not polled yet'}). Source: Ollama /api/ps.`}
+        </div>
+      </div>
+      <div>
+        <div>
+          GPU memory used:{' '}
+          <span className="font-mono text-cyan-400">
+            {gpu?.available ? `${mb(gpu.memory_used_mb)} / ${mb(gpu.memory_total_mb)}` : '—'}
+          </span>
+        </div>
+        <div>
+          Peak GPU memory used: <span className="font-mono text-rose-400">{mb(peakGpuMb || null)}</span>{' '}
+          <button onClick={onResetPeak} className="ml-1 underline text-gray-500 hover:text-gray-300 transition">
+            reset
+          </button>
+        </div>
+        <div className="text-[9px] text-gray-600 max-w-[230px]">
+          {gpu?.available
+            ? `${gpu.name}, all processes. Source: nvidia-smi on the backend host.`
+            : `Unavailable (${gpu?.error || 'not polled yet'}). Source: nvidia-smi on the backend host.`}
+        </div>
+      </div>
+      <Sparkline
+        title="GPU utilization"
+        source="nvidia-smi, whole GPU"
+        samples={samples}
+        field="gpuUtil"
+        unit="%"
+        max={100}
+        events={loadEvents}
+      />
+      <Sparkline
+        title="GPU memory used"
+        source="nvidia-smi, whole GPU"
+        samples={samples}
+        field="gpuMem"
+        unit="MB"
+        max={gpu?.memory_total_mb}
+        events={loadEvents}
+      />
+      {loadEvents.length > 0 && (
+        <div className="text-[10px]">
+          <div className="text-amber-300">Model load events</div>
+          {loadEvents.slice(-3).map((ev) => (
+            <div key={`${ev.t}-${ev.model}`} className="text-gray-400">
+              <span className="font-mono">{new Date(ev.t).toLocaleTimeString()}</span> {ev.model}
+            </div>
+          ))}
+          <div className="text-[9px] text-gray-600">Dashed lines on the charts. Source: new model in /api/ps.</div>
+        </div>
+      )}
+    </div>
+  )
 }
 
 function ChatMessage({ role, text, truncated, cancelled }) {
@@ -65,17 +212,17 @@ function TimingBar({ timing, loading, isBatch }) {
         // so it gets one client-visible number rather than a TTFT equal to TTLT.
         <div className="flex items-center gap-3 px-2 py-1.5 text-[10px] text-gray-400">
           <span title="Backend-measured: request received → last token from Ollama. The client sees nothing before this.">
-            Full response:{' '}
+            Full response (backend):{' '}
             <span className="font-mono text-amber-400">{show(ttlt)}</span>
           </span>
         </div>
       ) : (
         <div className="flex items-center gap-3 px-2 py-1.5 text-[10px] text-gray-400">
           <span title="Backend-measured: request received → first token from Ollama">
-            TTFT: <span className="font-mono text-emerald-400">{show(ttft)}</span>
+            TTFT (backend): <span className="font-mono text-emerald-400">{show(ttft)}</span>
           </span>
           <span title="Backend-measured: request received → last token from Ollama">
-            TTLT: <span className="font-mono text-amber-400">{show(ttlt)}</span>
+            TTLT (backend): <span className="font-mono text-amber-400">{show(ttlt)}</span>
           </span>
         </div>
       )}
@@ -88,7 +235,15 @@ function TimingBar({ timing, loading, isBatch }) {
         )}
         {summary && (
           <span title="Generations this backend had open against Ollama when this request arrived, including this one">
-            In flight at start: <span className="font-mono text-gray-500">{summary.inflight_at_start}</span>
+            In flight at start (backend): <span className="font-mono text-gray-500">{summary.inflight_at_start}</span>
+          </span>
+        )}
+        {summary?.cold_load && (
+          <span
+            className="text-amber-300"
+            title="Ollama's load_duration for this request. The model had to be loaded into memory first, which inflates every timing above."
+          >
+            Cold model load (Ollama): <span className="font-mono">{summary.ollama.load_ms} ms</span>
           </span>
         )}
       </div>
@@ -141,9 +296,10 @@ function RunComparison({ runs }) {
             <th className="pr-5 font-medium">Panels (N)</th>
             <th className="pr-5 font-medium">Concurrency</th>
             <th className="pr-5 font-medium">Model</th>
-            <th className="pr-5 font-medium">Stream TTFT (mean)</th>
-            <th className="pr-5 font-medium">Stream TTLT (mean)</th>
-            <th className="pr-5 font-medium">Batch full response (mean)</th>
+            <th className="pr-5 font-medium">Stream TTFT (backend, mean)</th>
+            <th className="pr-5 font-medium">Stream TTLT (backend, mean)</th>
+            <th className="pr-5 font-medium">Batch full response (backend, mean)</th>
+            <th className="pr-5 font-medium">Cold loads (Ollama)</th>
             <th className="pr-5 font-medium">Completed</th>
           </tr>
         </thead>
@@ -160,6 +316,7 @@ function RunComparison({ runs }) {
               <td className="pr-5 text-emerald-400">{cell(r.streamTtft)}</td>
               <td className="pr-5 text-amber-400">{cell(r.streamTtlt)}</td>
               <td className="pr-5 text-amber-400">{cell(r.batchResponse)}</td>
+              <td className="pr-5">{r.coldLoads}</td>
               <td className="pr-5">
                 {r.completed}/{r.panelCount}
               </td>
@@ -253,7 +410,10 @@ export default function App() {
   const [input, setInput] = useState('')
   const [panelCount, setPanelCount] = useState(2)
   const [panels, setPanels] = useState(() => initPanels(2))
-  const [vramStats, setVramStats] = useState({ current: 0, peak: 0 })
+  const [stats, setStats] = useState(null)
+  const [samples, setSamples] = useState([])
+  const [loadEvents, setLoadEvents] = useState([])
+  const [peakGpuMb, setPeakGpuMb] = useState(0)
   const [pendingCount, setPendingCount] = useState(null)
   const [availableModels, setAvailableModels] = useState([])
   const [selectedModel, setSelectedModel] = useState('')
@@ -283,42 +443,43 @@ export default function App() {
   const half = panelCount / 2
   const hasMessages = panels.some((p) => p.messages.length > 0)
 
-  const resetPeak = useCallback(() => {
-    setVramStats((prev) => ({ ...prev, peak: 0 }))
+  const resetPeak = useCallback(() => setPeakGpuMb(0), [])
+
+  const pollStats = useCallback(async () => {
+    try {
+      const resp = await fetch('/stats')
+      const data = await resp.json()
+      const sample = toSample(data)
+      setStats(data)
+      if (sample.gpuMem != null) setPeakGpuMb((prev) => Math.max(prev, sample.gpuMem))
+      setSamples((prev) => {
+        const last = prev[prev.length - 1]
+        if (last && last.t === sample.t && last.residentMb === sample.residentMb) return prev
+        // A model present now but not in the previous sample was just loaded.
+        if (last?.models && sample.models) {
+          const added = sample.models.filter((m) => !last.models.includes(m))
+          if (added.length) setLoadEvents((ev) => [...ev, ...added.map((model) => ({ t: sample.t, model }))])
+        }
+        return [...prev, sample].slice(-MAX_SAMPLES)
+      })
+    } catch {}
   }, [])
 
-  // Poll VRAM stats while requests are active
+  // One reading on load so the labels have values before the first run.
   useEffect(() => {
-    if (anyLoading) {
-      const poll = async () => {
-        try {
-          const resp = await fetch('/stats')
-          const data = await resp.json()
-          const mb = data.vram_mb || 0
-          setVramStats((prev) => ({
-            current: mb,
-            peak: Math.max(prev.peak, mb),
-          }))
-        } catch {}
-      }
-      poll()
-      pollRef.current = setInterval(poll, 300)
-      return () => clearInterval(pollRef.current)
-    } else {
-      if (pollRef.current) clearInterval(pollRef.current)
-      // Do one final poll to capture the last value
-      fetch('/stats')
-        .then((r) => r.json())
-        .then((data) => {
-          const mb = data.vram_mb || 0
-          setVramStats((prev) => ({
-            current: mb,
-            peak: Math.max(prev.peak, mb),
-          }))
-        })
-        .catch(() => {})
+    pollStats()
+  }, [pollStats])
+
+  // Poll while requests are active, then once more to capture the settled value.
+  useEffect(() => {
+    if (!anyLoading) {
+      pollStats()
+      return
     }
-  }, [anyLoading])
+    pollStats()
+    pollRef.current = setInterval(pollStats, STATS_POLL_MS)
+    return () => clearInterval(pollRef.current)
+  }, [anyLoading, pollStats])
 
   // Abort every in-flight request. The browser closes each connection, the
   // backend sees the disconnect, and it closes its Ollama request in turn.
@@ -434,6 +595,9 @@ export default function App() {
       streamAccRef.current = {}
       const controller = new AbortController()
       abortRef.current = controller
+
+      setSamples((prev) => prev.slice(-1))
+      setLoadEvents([])
 
       const userMsg = { role: 'user', text: msg }
       const panelPrefixes = panels.map((p) => p.prefix.trim())
@@ -657,24 +821,6 @@ export default function App() {
           <span className="text-gray-500 font-normal text-sm">— Batch vs Streaming</span>
         </h1>
         <div className="flex items-center gap-4 text-xs text-gray-400">
-          <span>
-            VRAM:{' '}
-            <span className="font-mono text-cyan-400">
-              {vramStats.current ? `${vramStats.current.toLocaleString()} MB` : '—'}
-            </span>
-          </span>
-          <span>
-            Peak:{' '}
-            <span className="font-mono text-rose-400">
-              {vramStats.peak ? `${vramStats.peak.toLocaleString()} MB` : '—'}
-            </span>
-          </span>
-          <button
-            onClick={resetPeak}
-            className="rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 px-2 py-1 text-[10px] text-gray-400 hover:text-gray-200 transition"
-          >
-            Reset Peak
-          </button>
           {availableModels.length > 0 && (
             <select
               value={selectedModel}
@@ -689,6 +835,14 @@ export default function App() {
           )}
         </div>
       </header>
+
+      <Telemetry
+        stats={stats}
+        samples={samples}
+        loadEvents={loadEvents}
+        peakGpuMb={peakGpuMb}
+        onResetPeak={resetPeak}
+      />
 
       {/* Input area */}
       <form
