@@ -7,7 +7,7 @@ A spec for a slide deck that explains the two_streams project.
 the metrics it surfaces.
 
 ## Build notes
-16:9; **python-pptx** or hand-author. `slides2video` can narrate it. Source: `CLAUDE.md`, `specs/`.
+16:9; **python-pptx** or hand-author. `slides2video` can narrate it. Source: `CLAUDE.md`, `docs/archive/specs/`.
 
 ## Slide outline
 1. **Title** — "two_streams — batch vs. streaming LLM responses, side by side."
@@ -20,7 +20,7 @@ the metrics it surfaces.
 5. **Architecture** — single-file FastAPI backend (`backend/main.py`, port 8001) proxying to
    **Ollama**; React/Vite frontend (port 5173).
 6. **Edge cases** — streaming/batch error handling, aborted-stream indicator, VRAM-peak accuracy
-   (see `specs/`).
+   (see `docs/archive/specs/`).
 7. **Demo** — fire a prompt across 4 panels; watch streaming win on TTFT.
 8. **Closing** — `./scripts/start_all.sh` to run; note no tests/CI; link `CLAUDE.md`.
 

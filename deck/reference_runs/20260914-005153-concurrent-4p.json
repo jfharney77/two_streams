@@ -1,0 +1,262 @@
+{
+  "schema": "two_streams.run/1",
+  "saved_at": "2026-09-14T00:51:53.823088+00:00",
+  "prompt": "In three sentences, explain why the sky is blue.",
+  "model": "qwen2.5:latest",
+  "panel_count": 4,
+  "mode": "concurrent",
+  "started_at": "2026-09-14T00:51:43.581772+00:00",
+  "panels": [
+    {
+      "index": 0,
+      "kind": "batch",
+      "status": "completed",
+      "ttft_ms": 10094.3,
+      "ttlt_ms": 10094.3,
+      "server_ttft_ms": 655.5,
+      "error": null,
+      "summary": {
+        "server_ttft_ms": 655.5,
+        "server_ttlt_ms": 10094.3,
+        "inflight_at_start": 1,
+        "ollama": {
+          "load_ms": 54.9,
+          "prompt_eval_ms": 100.3,
+          "prompt_eval_count": 40,
+          "eval_ms": 9439.3,
+          "eval_count": 107,
+          "total_ms": 9655.2
+        },
+        "cold_load": false,
+        "received_at_ms": 1789347103723
+      }
+    },
+    {
+      "index": 1,
+      "kind": "batch",
+      "status": "completed",
+      "ttft_ms": 9929.1,
+      "ttlt_ms": 9929.1,
+      "server_ttft_ms": 515.0,
+      "error": null,
+      "summary": {
+        "server_ttft_ms": 515.0,
+        "server_ttlt_ms": 9929.1,
+        "inflight_at_start": 3,
+        "ollama": {
+          "load_ms": 52.2,
+          "prompt_eval_ms": 101.7,
+          "prompt_eval_count": 40,
+          "eval_ms": 9390.4,
+          "eval_count": 106,
+          "total_ms": 9598.8
+        },
+        "cold_load": false,
+        "received_at_ms": 1789347103870
+      }
+    },
+    {
+      "index": 2,
+      "kind": "stream",
+      "status": "completed",
+      "ttft_ms": 514.7,
+      "ttlt_ms": 7673.8,
+      "server_ttft_ms": 514.7,
+      "error": null,
+      "summary": {
+        "server_ttft_ms": 514.7,
+        "server_ttlt_ms": 7673.8,
+        "inflight_at_start": 4,
+        "ollama": {
+          "load_ms": 57.6,
+          "prompt_eval_ms": 103.0,
+          "prompt_eval_count": 40,
+          "eval_ms": 7163.1,
+          "eval_count": 80,
+          "total_ms": 7373.1
+        },
+        "cold_load": false,
+        "received_at_ms": 1789347103871
+      }
+    },
+    {
+      "index": 3,
+      "kind": "stream",
+      "status": "completed",
+      "ttft_ms": 512.1,
+      "ttlt_ms": 9463.1,
+      "server_ttft_ms": 512.1,
+      "error": null,
+      "summary": {
+        "server_ttft_ms": 512.1,
+        "server_ttlt_ms": 9463.1,
+        "inflight_at_start": 2,
+        "ollama": {
+          "load_ms": 37.9,
+          "prompt_eval_ms": 98.3,
+          "prompt_eval_count": 40,
+          "eval_ms": 8956.0,
+          "eval_count": 101,
+          "total_ms": 9160.2
+        },
+        "cold_load": false,
+        "received_at_ms": 1789347103868
+      }
+    }
+  ],
+  "telemetry": [
+    {
+      "t": 1789347104158,
+      "gpuUtil": 64.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347104487,
+      "gpuUtil": 48.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347104989,
+      "gpuUtil": 61.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347106007,
+      "gpuUtil": 50.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347106495,
+      "gpuUtil": 59.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347106997,
+      "gpuUtil": 61.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347107499,
+      "gpuUtil": 64.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347108627,
+      "gpuUtil": 58.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347109015,
+      "gpuUtil": 55.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347109514,
+      "gpuUtil": 62.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347110552,
+      "gpuUtil": 51.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347111052,
+      "gpuUtil": 46.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347111563,
+      "gpuUtil": 47.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347112066,
+      "gpuUtil": 56.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347113175,
+      "gpuUtil": 55.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    },
+    {
+      "t": 1789347113579,
+      "gpuUtil": 53.0,
+      "gpuMem": 6051.0,
+      "residentMb": 5936.2,
+      "models": [
+        "qwen2.5:latest"
+      ]
+    }
+  ],
+  "load_events": [],
+  "client": {
+    "user_agent": "scripts/reference_run.py"
+  },
+  "backend": {
+    "ollama_base_url": "http://172.30.48.1:11434",
+    "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "gpu_memory_total_mb": 8188.0
+  }
+}

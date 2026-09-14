@@ -1,5 +1,7 @@
 """Build two_streams.pptx — 8-slide deck per POWERPOINT_SPEC.md."""
 
+import os
+
 from pptx import Presentation
 from pptx.util import Inches, Pt, Emu
 from pptx.dml.color import RGBColor
@@ -283,7 +285,7 @@ def slide_architecture(prs):
 def slide_edge_cases(prs):
     s = blank_slide(prs)
     bg(s)
-    heading(s, "Edge cases & hardening", "Details in specs/")
+    heading(s, "Edge cases & hardening", "Details in docs/archive/specs/")
     bullet_list(s,
         ["Streaming pre-flight probe: HEAD /api/tags before streaming (502/504 on failure)",
          "Mid-stream SSE error events: data: {\"error\": \"...\", \"done\": true} emitted on exception",
@@ -361,8 +363,8 @@ def slide_closing(prs):
         ["Backend on :8001 · Frontend on :5173 (Vite dev proxy)",
          "Set OLLAMA_BASE_URL and OLLAMA_MODEL in backend/.env",
          "Switch models at runtime from the header dropdown",
-         "No test suite, no linter, no CI — contributions welcome",
-         "Full design notes in CLAUDE.md · edge-case specs in specs/"],
+         "pytest suite against a fake Ollama, run in GitLab CI",
+         "Full design notes in CLAUDE.md · roadmap in ROADMAP.md"],
         top=Inches(2.3), size=18, row_h=Inches(0.52))
 
     label(s, "github.com/…/two_streams  ·  CLAUDE.md  ·  ./scripts/",
@@ -383,7 +385,7 @@ def main():
     slide_edge_cases(prs)
     slide_demo(prs)
     slide_closing(prs)
-    out = "two_streams.pptx"
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "two_streams.pptx")
     prs.save(out)
     print(f"Saved {out}  ({len(prs.slides)} slides)")
 
