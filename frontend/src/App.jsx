@@ -34,7 +34,7 @@ async function fetchModels() {
   return resp.json()
 }
 
-function ChatMessage({ role, text, truncated }) {
+function ChatMessage({ role, text, truncated, cancelled }) {
   return (
     <div className={`flex ${role === 'user' ? 'justify-end' : 'justify-start'} mb-2`}>
       <div
@@ -46,7 +46,9 @@ function ChatMessage({ role, text, truncated }) {
       >
         {text}
         {truncated && (
-          <span className="ml-1.5 text-[9px] text-gray-400 italic font-medium not-italic">[interrupted]</span>
+          <span className="ml-1.5 text-[9px] text-gray-400 italic font-medium not-italic">
+            {cancelled ? '[cancelled]' : '[interrupted]'}
+          </span>
         )}
       </div>
     </div>
@@ -169,7 +171,19 @@ function RunComparison({ runs }) {
   )
 }
 
-function ChatPanel({ title, messages, timing, loading, isBatch, prefix, prefixOpen, onPrefixChange, onTogglePrefix }) {
+const STATUS_BADGES = {
+  completed: { label: 'Completed', className: 'border-emerald-800 text-emerald-400 bg-emerald-950/40' },
+  cancelled: { label: 'Cancelled', className: 'border-amber-700 text-amber-300 bg-amber-950/50' },
+  error: { label: 'Error', className: 'border-rose-800 text-rose-400 bg-rose-950/40' },
+}
+
+function StatusBadge({ status }) {
+  const badge = STATUS_BADGES[status]
+  if (!badge) return null
+  return <span className={`text-[9px] px-1.5 py-0.5 rounded border ${badge.className}`}>{badge.label}</span>
+}
+
+function ChatPanel({ title, messages, timing, loading, status, isBatch, prefix, prefixOpen, onPrefixChange, onTogglePrefix }) {
   const scrollRef = useRef(null)
 
   useEffect(() => {
@@ -194,8 +208,10 @@ function ChatPanel({ title, messages, timing, loading, isBatch, prefix, prefixOp
         >
           {prefixOpen ? '▾ prefix' : '▸ prefix'}{prefix && !prefixOpen ? ' •' : ''}
         </button>
-        {loading && (
+        {loading ? (
           <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+        ) : (
+          <StatusBadge status={status} />
         )}
       </div>
       {prefixOpen && (
@@ -214,7 +230,7 @@ function ChatPanel({ title, messages, timing, loading, isBatch, prefix, prefixOp
           <p className="text-gray-600 text-[10px] text-center mt-4">Waiting…</p>
         )}
         {messages.map((m, i) => (
-          <ChatMessage key={i} role={m.role} text={m.text} truncated={m.truncated} />
+          <ChatMessage key={i} role={m.role} text={m.text} truncated={m.truncated} cancelled={m.cancelled} />
         ))}
       </div>
       <TimingBar timing={timing} loading={loading} isBatch={isBatch} />
@@ -227,6 +243,7 @@ function initPanels(count) {
     messages: [],
     timing: { ttft: null, ttlt: null, internalTtft: null, summary: null },
     loading: false,
+    status: 'idle', // idle | running | completed | cancelled | error
     prefix: '',
     prefixOpen: false,
   }))
@@ -303,11 +320,27 @@ export default function App() {
     }
   }, [anyLoading])
 
+  // Abort every in-flight request. The browser closes each connection, the
+  // backend sees the disconnect, and it closes its Ollama request in turn.
+  const abortRun = useCallback(() => {
+    if (abortRef.current) abortRef.current.abort()
+  }, [])
+
+  // Closing or navigating away aborts too, so no generation outlives the page.
+  useEffect(() => {
+    window.addEventListener('pagehide', abortRun)
+    return () => {
+      window.removeEventListener('pagehide', abortRun)
+      abortRun()
+    }
+  }, [abortRun])
+
   const applyCountChange = useCallback((n) => {
+    abortRun()
     setPanelCount(n)
     setPanels(initPanels(n))
     setPendingCount(null)
-  }, [])
+  }, [abortRun])
 
   const handleCountChange = useCallback(
     (e) => {
@@ -394,7 +427,7 @@ export default function App() {
 
       setInput('')
 
-      if (abortRef.current) abortRef.current.abort()
+      abortRun()
       // Cancel any pending flush and drop stale accumulators from the prior run.
       if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current)
       rafPendingRef.current = false
@@ -435,6 +468,7 @@ export default function App() {
             messages: [...msgs, userMsg],
             timing: { ttft: null, ttlt: null, internalTtft: null, summary: null },
             loading: true,
+            status: 'running',
             prefix: p.prefix,
             prefixOpen: p.prefixOpen,
           }
@@ -466,9 +500,12 @@ export default function App() {
         const fail = (message) => {
           result.status = 'error'
           result.error = message
-          updatePanel(i, (p) => ({
-            messages: [...p.messages, { role: 'assistant', text: `Error: ${message}` }],
-          }))
+          updatePanel(i, (p) => {
+            const msgs = [...p.messages]
+            // Replace the empty streaming placeholder rather than leaving a blank bubble.
+            if (msgs.length > 0 && msgs[msgs.length - 1].role === 'assistant' && !msgs[msgs.length - 1].text) msgs.pop()
+            return { messages: [...msgs, { role: 'assistant', text: `Error: ${message}` }] }
+          })
         }
 
         try {
@@ -560,13 +597,23 @@ export default function App() {
         } catch (err) {
           if (err.name === 'AbortError') {
             result.status = 'cancelled'
+            flushAllDirty()
+            // Keep whatever streamed so far, marked as cancelled; it stays out of history.
+            if (!isBatch) {
+              updatePanel(i, (p) => {
+                const msgs = [...p.messages]
+                const last = msgs[msgs.length - 1]
+                if (last && last.role === 'assistant') msgs[msgs.length - 1] = { ...last, truncated: true, cancelled: true }
+                return { messages: msgs }
+              })
+            }
           } else {
             fail(err.message)
           }
           return result
         } finally {
           delete streamAccRef.current[i]
-          updatePanel(i, () => ({ loading: false }))
+          updatePanel(i, () => ({ loading: false, status: result.status }))
         }
       }
 
@@ -580,7 +627,7 @@ export default function App() {
         for (const i of indices) {
           if (controller.signal.aborted) {
             results.push({ index: i, kind: i < half ? 'batch' : 'stream', status: 'cancelled' })
-            updatePanel(i, () => ({ loading: false }))
+            updatePanel(i, () => ({ loading: false, status: 'cancelled' }))
             continue
           }
           results.push(await runPanel(i))
@@ -594,7 +641,7 @@ export default function App() {
         [runMode]: summarizeRun({ mode: runMode, panelCount, model: runModel, prompt: msg, panels: results }),
       }))
     },
-    [input, panelCount, half, panels, updatePanel, scheduleFlush, flushAllDirty, selectedModel, mode],
+    [input, panelCount, half, panels, updatePanel, scheduleFlush, flushAllDirty, selectedModel, mode, abortRun],
   )
 
   // Grid layout: batch panels on left, stream panels on right
@@ -681,13 +728,23 @@ export default function App() {
           className="flex-1 rounded-xl bg-gray-800 border border-gray-700 px-4 py-2.5 text-sm text-gray-100 placeholder-gray-500 outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition"
           disabled={anyLoading}
         />
-        <button
-          type="submit"
-          disabled={anyLoading || !input.trim()}
-          className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed px-5 py-2.5 text-sm font-medium transition"
-        >
-          Send
-        </button>
+        {anyLoading ? (
+          <button
+            type="button"
+            onClick={abortRun}
+            className="rounded-xl bg-rose-700 hover:bg-rose-600 px-5 py-2.5 text-sm font-medium transition"
+          >
+            Stop
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={!input.trim()}
+            className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed px-5 py-2.5 text-sm font-medium transition"
+          >
+            Send
+          </button>
+        )}
       </form>
 
       <Methodology open={methodologyOpen} onToggle={() => setMethodologyOpen((v) => !v)} />
@@ -732,6 +789,7 @@ export default function App() {
                 messages={p.messages}
                 timing={p.timing}
                 loading={p.loading}
+                status={p.status}
                 isBatch={true}
                 prefix={p.prefix}
                 prefixOpen={p.prefixOpen}
@@ -758,6 +816,7 @@ export default function App() {
                 messages={p.messages}
                 timing={p.timing}
                 loading={p.loading}
+                status={p.status}
                 isBatch={false}
                 prefix={p.prefix}
                 prefixOpen={p.prefixOpen}

@@ -1,16 +1,21 @@
+import asyncio
+import logging
 import os
 import time
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import aclosing
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 import httpx
 
 load_dotenv()
+
+logger = logging.getLogger("two_streams")
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:latest")
@@ -23,6 +28,8 @@ COLD_LOAD_THRESHOLD_MS = 500.0
 _transport: httpx.AsyncBaseTransport | None = None
 # Generations this backend currently has open against Ollama.
 _inflight = 0
+# How often the batch endpoint checks whether the browser has gone away.
+DISCONNECT_POLL_S = 0.1
 
 
 def _ollama_client(timeout: float) -> httpx.AsyncClient:
@@ -234,17 +241,48 @@ async def _ollama_chat(payload: dict, t_received: float) -> AsyncIterator[dict]:
         _inflight -= 1
 
 
+class ClientDisconnected(Exception):
+    pass
+
+
+async def _until_disconnect(request: Request, work: Awaitable):
+    """Await `work`, cancelling it as soon as the client disconnects.
+
+    Cancelling unwinds the `client.stream(...)` block inside _ollama_chat, which
+    closes the HTTP connection to Ollama; Ollama stops a generation when its
+    client connection closes, so the GPU is freed instead of finishing a reply
+    nobody will read.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=DISCONNECT_POLL_S)
+            if done:
+                return task.result()
+            if await request.is_disconnected():
+                raise ClientDisconnected()
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
 def _sse(data: dict) -> str:
     return f"data: {json.dumps(data)}\n\n"
 
 
 @app.post("/chat/batch")
-async def chat_batch(req: ChatRequest):
+async def chat_batch(req: ChatRequest, request: Request):
     """Return the full response as one JSON body.
 
     Ollama is still streamed internally so the server-side first-token time can
     be reported, but the client sees nothing until the last token, so the only
     client-visible timing is time_to_last_token_ms.
+
+    If the client disconnects mid-generation the upstream request is cancelled.
     """
     t_received = time.perf_counter()
     received_at_ms = round(time.time() * 1000)
@@ -252,12 +290,21 @@ async def chat_batch(req: ChatRequest):
 
     tokens: list[str] = []
     last: dict | None = None
+
+    async def collect():
+        nonlocal last
+        async with aclosing(_ollama_chat(payload, t_received)) as events:
+            async for event in events:
+                tokens.append(event["token"])
+                last = event
+
     try:
-        async for event in _ollama_chat(payload, t_received):
-            tokens.append(event["token"])
-            last = event
+        await _until_disconnect(request, collect())
     except OllamaError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except ClientDisconnected:
+        logger.info("batch client disconnected; cancelled upstream Ollama request")
+        return Response(status_code=499)  # nobody is listening; nginx's "client closed request"
 
     summary = {**last["summary"], "received_at_ms": received_at_ms}
     return {
@@ -282,6 +329,12 @@ async def chat_stream(req: ChatRequest):
 
     There is deliberately no pre-flight probe: it would add an extra Ollama
     round-trip to stream panels only, skewing the comparison with batch.
+
+    Client disconnect: Starlette's StreamingResponse listens for
+    `http.disconnect` and cancels this generator, even while it is waiting on
+    Ollama for the first token. `aclosing` guarantees the upstream generator
+    is closed at that moment (not whenever it is garbage-collected), which
+    closes the connection to Ollama and stops the generation.
     """
     t_received = time.perf_counter()
     received_at_ms = round(time.time() * 1000)
@@ -289,10 +342,17 @@ async def chat_stream(req: ChatRequest):
 
     async def generate():
         try:
-            async for event in _ollama_chat(payload, t_received):
-                if event["done"]:
-                    event["summary"]["received_at_ms"] = received_at_ms
-                yield _sse(event)
+            async with aclosing(_ollama_chat(payload, t_received)) as events:
+                async for event in events:
+                    if event["done"]:
+                        event["summary"]["received_at_ms"] = received_at_ms
+                    yield _sse(event)
+        except asyncio.CancelledError:
+            logger.info("stream client disconnected; cancelled upstream Ollama request")
+            raise
+        except GeneratorExit:
+            logger.info("stream closed early; cancelled upstream Ollama request")
+            raise
         except OllamaError as exc:
             yield _sse({"error": str(exc), "done": True})
         except Exception as exc:  # never leave the client waiting on a dead stream
